@@ -14,9 +14,6 @@
 //! scrolls by the wheel and by keys: Page Down and Page Up from anywhere in the dialog, and the arrows,
 //! Home and End once Tab has reached the body itself (after its last control, before the buttons;
 //! a 2 px `ink` box marks it then).
-//!
-//! A dialog may keep a line under its buttons (a note, `small` in `text_muted`, 8 under them) for
-//! why its main button is off; while its room is kept the body's room does not change with its words.
 
 use egui::{
     Align, Align2, Context, CornerRadius, EventFilter, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, Response, ScrollArea, Sense, Stroke,
@@ -37,8 +34,6 @@ const TOP_SHARE: f32 = 0.18;
 const TOP: f32 = 140.0;
 /// How far an arrow key scrolls a dialog's body; a page is the body's view less this.
 const KEY_STEP: f32 = 40.0;
-/// The gap between the buttons and the note under them.
-const NOTE_GAP: f32 = 8.0;
 
 /// How a dialog's button looks: the main answer (`ink`), a destructive one (`danger`), or the
 /// others (an outline: Cancel).
@@ -100,8 +95,6 @@ pub struct Shown {
     pub entered: bool,
     /// The scrolling body itself, which the keyboard can reach, while the body scrolls.
     pub body: Option<Response>,
-    /// The note under the buttons, when it says something.
-    pub note: Option<Response>,
 }
 
 type Body<'a> = Box<dyn FnOnce(&mut Ui, &mut [Button]) + 'a>;
@@ -115,13 +108,11 @@ pub struct Dialog<'a> {
     buttons: Vec<Button>,
     wide: bool,
     enter: bool,
-    /// The note under the buttons: whether its room is kept, and its words.
-    note: Option<Option<Words>>,
 }
 
 impl<'a> Dialog<'a> {
     pub fn new(id: Id, title: &'a str) -> Dialog<'a> {
-        Dialog { id, title, text: None, body: None, buttons: Vec::new(), wide: false, enter: false, note: None }
+        Dialog { id, title, text: None, body: None, buttons: Vec::new(), wide: false, enter: false }
     }
 
     /// Enter presses the main button from anywhere in the dialog but a focused button (which
@@ -154,13 +145,6 @@ impl<'a> Dialog<'a> {
     /// by what was typed this frame.
     pub fn body(mut self, add: impl FnOnce(&mut Ui, &mut [Button]) + 'a) -> Dialog<'a> {
         self.body = Some(Box::new(add));
-        self
-    }
-
-    /// A line under the buttons, its room kept whether it says something (`words`) or not, so
-    /// that the body's room stays the same as the words come and go.
-    pub fn note(mut self, words: Option<Words>) -> Dialog<'a> {
-        self.note = Some(words);
         self
     }
 
@@ -211,7 +195,7 @@ impl<'a> Dialog<'a> {
 
     /// Its content in a card `card` wide and at most `most` tall: the body scrolls past that.
     fn content(self, ui: &mut Ui, card: f32, most: f32) -> Shown {
-        let Dialog { id, title, text, body, mut buttons, note, .. } = self;
+        let Dialog { id, title, text, body, mut buttons, .. } = self;
         let width = inside_width(card);
         ui.set_width(width);
         let top = ui.cursor().top();
@@ -222,20 +206,12 @@ impl<'a> Dialog<'a> {
                 ui.add_space(DIALOG_HEAD_GAP);
                 ui.add(Label::new(words.job(tokens(ui.ctx()).text)).wrap())
             });
-            // The note's words laid out, or one empty line of its size for its room.
-            let note = note.map(|words| {
-                let job = words.clone().unwrap_or_else(|| Words::from(" ")).small_job(tokens(ui.ctx()).text_muted);
-                let mut job = job;
-                job.wrap.max_width = width;
-                (words.is_some(), ui.painter().layout_job(job))
-            });
-            let note_room = note.as_ref().map_or(0.0, |(_, galley)| NOTE_GAP + galley.size().y);
             let mut keys = None;
             if let Some(body) = body {
                 ui.add_space(DIALOG_GAP);
-                // What is left for the body once the head above it, the buttons, the note and the
+                // What is left for the body once the head above it, the buttons and the
                 // card's padding and edges have their room.
-                let fixed = (ui.cursor().top() - top) + DIALOG_GAP + BUTTON_H + note_room + 2.0 * (f32::from(DIALOG_PAD) + EDGE);
+                let fixed = (ui.cursor().top() - top) + DIALOG_GAP + BUTTON_H + 2.0 * (f32::from(DIALOG_PAD) + EDGE);
                 let room = (most - fixed).max(BUTTON_H);
                 let t = tokens(ui.ctx());
                 let scrolled = ScrollArea::vertical().id_salt(id.with("body")).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
@@ -281,13 +257,7 @@ impl<'a> Dialog<'a> {
             ui.add_space(DIALOG_GAP);
             let drawn = row(ui, &buttons, width);
             let pressed = drawn.iter().position(Response::clicked);
-            let note = note.and_then(|(says, galley)| {
-                ui.add_space(NOTE_GAP);
-                let (rect, r) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::hover());
-                ui.painter().galley(rect.min, galley, tokens(ui.ctx()).text_muted);
-                says.then_some(r)
-            });
-            Shown { pressed, text, buttons: buttons.into_iter().zip(drawn).collect(), entered: false, body: keys, note }
+            Shown { pressed, text, buttons: buttons.into_iter().zip(drawn).collect(), entered: false, body: keys }
         })
         .inner
     }

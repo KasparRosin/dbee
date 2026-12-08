@@ -311,9 +311,6 @@ pub(crate) struct View {
     /// Export Database…'s form while the export it started runs: a `toolMissing` or
     /// `toolRefused` its job ends with reopens it ([`crate::dialogs::reopened`]).
     pub sent_database: Option<(JobId, Box<crate::database_dialogs::DatabaseForm>)>,
-    /// Import Database…'s form for each replace of rows it started that still runs (one per
-    /// connection): a refusal before anything changed reopens it ([`crate::dialogs::import_refused`]).
-    pub sent_import: Vec<(JobId, Box<crate::database_import::ImportForm>)>,
     /// Commands run and jobs ended so far: what the window shows from the engine may have
     /// changed since a count it saw.
     pub ran: u64,
@@ -337,7 +334,6 @@ impl View {
             dialog: None,
             tool_search_failed: None,
             sent_database: None,
-            sent_import: Vec::new(),
             ran: 0,
             losses_asked: None,
             exported_from: Vec::new(),
@@ -391,7 +387,7 @@ pub(crate) fn open_after(
     result: &Result<Json, EngineError>,
     kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
 ) -> Option<(ConnectionId, Json)> {
-    if command != "database.import" || params["into"] != "new" {
+    if command != "database.import" {
         return None;
     }
     let connection = ConnectionId(params.get("connection")?.as_u64()?);
@@ -407,14 +403,14 @@ pub(crate) fn open_after(
 
 /// The `schema.refresh` params after a database import into a new MySQL or MariaDB database:
 /// there a new database is one more in the tree of the connection the import ran on, which the
-/// tree shows once it has read the server again. `None` for another engine, a replace, a failure.
+/// tree shows once it has read the server again. `None` for another engine or a failure.
 pub(crate) fn refresh_after(
     command: &str,
     params: &Json,
     result: &Result<Json, EngineError>,
     kind: impl Fn(ConnectionId) -> Option<dbee_config::DbKind>,
 ) -> Option<Json> {
-    if command != "database.import" || params["into"] != "new" {
+    if command != "database.import" {
         return None;
     }
     let connection = ConnectionId(params.get("connection")?.as_u64()?);
@@ -1118,10 +1114,6 @@ impl DbeeApp {
         }
         // A database export that found no tool, or was refused one, says so in its dialog.
         if command == "database.export" && dialogs::reopened(self, job, &result) {
-            return;
-        }
-        // A replace of rows refused before anything changed says so in its dialog.
-        if command == "database.import" && dialogs::import_refused(self, job, &result) {
             return;
         }
         // A read of another file the import page refused says why under its FILE.
@@ -2068,7 +2060,7 @@ mod tests {
             _ => None,
         };
         let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
-        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.dump", "into": "new" });
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.dump" });
         assert_eq!(
             open_after("database.import", &new(json!(2)), &made, kind),
             Some((ConnectionId(2), json!({ "connection": 2, "database": "shop_2" }))),
@@ -2083,12 +2075,10 @@ mod tests {
         );
         assert_eq!(open_after("database.import", &new(Json::Null), &made, kind), None, "no connection named: no OPEN");
         assert_eq!(open_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open: no OPEN");
-        let replace = json!({ "connection": 2, "path": "/tmp/shop.dump", "into": "replace" });
-        assert_eq!(open_after("database.import", &replace, &made, kind), None, "a replace: no OPEN");
     }
 
     /// A new MySQL or MariaDB database is read into the tree of the connection the import ran
-    /// on; a PostgreSQL or SQLite one is not (OPEN goes there), nor a replace or a failure.
+    /// on; a PostgreSQL or SQLite one is not (OPEN goes there), nor a failure.
     #[test]
     fn a_new_mysql_database_refreshes_the_imports_own_tree() {
         use dbee_config::DbKind;
@@ -2098,16 +2088,14 @@ mod tests {
             5 => Some(DbKind::MariaDb),
             _ => None,
         };
-        let made: Result<Json, EngineError> = Ok(json!({ "into": "new", "database": "shop_2" }));
-        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.sql", "into": "new", "name": "shop_2" });
+        let made: Result<Json, EngineError> = Ok(json!({ "database": "shop_2" }));
+        let new = |c: Json| json!({ "connection": c, "path": "/tmp/shop.sql", "name": "shop_2" });
         assert_eq!(refresh_after("database.import", &new(json!(3)), &made, kind), Some(json!({ "connection": 3 })), "MySQL");
         assert_eq!(refresh_after("database.import", &new(json!(5)), &made, kind), Some(json!({ "connection": 5 })), "MariaDB");
         assert_eq!(refresh_after("database.import", &new(json!(2)), &made, kind), None, "PostgreSQL: OPEN instead");
         assert_eq!(refresh_after("database.import", &new(json!(9)), &made, kind), None, "a connection no longer open");
         let failed: Result<Json, EngineError> = Err(EngineError::Busy("x".into()));
         assert_eq!(refresh_after("database.import", &new(json!(3)), &failed, kind), None, "a failure");
-        let replace = json!({ "connection": 3, "path": "/tmp/shop.sql", "into": "replace" });
-        assert_eq!(refresh_after("database.import", &replace, &made, kind), None, "a replace");
     }
 
     /// An older notice goes only for the same outcome: the same words with the same action and

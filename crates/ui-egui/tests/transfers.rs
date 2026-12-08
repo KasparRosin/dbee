@@ -1068,8 +1068,8 @@ fn database_dialog(ui: &mut Ui) {
 }
 
 /// Unarmed, mysql80 saved without a database: Import Database… names no database the connection
-/// has not opened: its line says a database on the connection, never the connection's name as
-/// the database's.
+/// has not opened: its line says a new database on the connection, never the connection's name
+/// as the database's.
 #[test]
 fn import_database_on_a_connection_without_a_database_names_none() {
     let db = dbee_testkit::require_testdb!();
@@ -1081,7 +1081,7 @@ fn import_database_on_a_connection_without_a_database_names_none() {
     import_file(&mut ui, &path);
     let text = ui.value("dialog-text");
     let said = text.as_str().unwrap_or_default();
-    assert!(said.starts_with(&format!("Into a database on {},", t.name())), "{said}");
+    assert!(said.starts_with(&format!("Into a new database on {},", t.name())), "{said}");
 }
 
 /// Unarmed, the real `mysqldump` on mysql80 through Export Database… of a small database of the
@@ -2004,7 +2004,7 @@ fn import_dialog(ui: &mut Ui, name: &str) -> std::path::PathBuf {
 
 /// A file read and fit to import: one plain line under its facts says its statements run with
 /// the rights of the account dbee signs in as, and that it is trusted as a program is; it stands
-/// before INTO and the main button, also in the small window.
+/// before NAME and the main button, also in the small window.
 #[test]
 fn a_read_dump_says_whose_rights_it_runs_with_before_import() {
     let db = dbee_testkit::require_testdb!();
@@ -2017,8 +2017,8 @@ fn a_read_dump_says_whose_rights_it_runs_with_before_import() {
             "Its statements run on pg14 with every right of the account dbee signs in as. Import only a file you trust, as you would run a program."
         )
     );
-    let (facts, trust, into) = (rect(&mut ui, "dialog-file-facts"), rect(&mut ui, "dialog-trust"), rect(&mut ui, "dialog-into"));
-    assert!(facts.bottom() <= trust.top() && trust.bottom() <= into.top(), "facts {facts:?}, then the line {trust:?}, then INTO {into:?}");
+    let (facts, trust, name) = (rect(&mut ui, "dialog-file-facts"), rect(&mut ui, "dialog-trust"), rect(&mut ui, "dialog-name"));
+    assert!(facts.bottom() <= trust.top() && trust.bottom() <= name.top(), "facts {facts:?}, then the line {trust:?}, then NAME {name:?}");
     assert!(trust.top() >= 0.0 && trust.bottom() <= 420.0, "in view: {trust:?}");
 }
 
@@ -2037,18 +2037,14 @@ fn import_database_reads_the_file_and_says_what_it_is() {
     assert!(facts.as_str().is_some_and(|f| f.starts_with("Archive of dbee from PostgreSQL ") && f.ends_with(": 4 tables.")), "{facts}");
     let tool = ui.value("dialog-tool");
     assert_eq!((tool["state"].clone(), tool["tool"].clone()), (json!("found"), json!("pg_restore")), "an archive needs pg_restore: {tool}");
-    assert_eq!(ui.value("dialog-into"), json!(null), "nothing chosen");
-    assert!(!enabled(&mut ui, "dialog-ok"), "IMPORT off until INTO is chosen");
     assert_eq!(ui.value("dialog-tables-all"), json!("all"), "an archive's tables, all ticked");
-    ui.click("dialog-into-new");
-    ui.frame();
     assert_eq!(ui.value("dialog-name"), json!("dbee_2026_12_01"), "the file's database and day");
-    assert_eq!(ui.value("dialog-ok"), json!({ "label": "Import", "style": "primary" }));
+    assert_eq!(ui.value("dialog-ok"), json!("Import"));
     assert!(enabled(&mut ui, "dialog-ok"));
 }
 
 #[test]
-fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
+fn plain_sql_has_no_tool_line_and_lists_no_tables() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({}));
@@ -2056,74 +2052,6 @@ fn plain_sql_has_no_tool_line_and_replace_turns_the_button_danger() {
     assert!(ui.value("dialog-file-facts").as_str().is_some_and(|f| f.starts_with("Plain SQL, gzip-compressed, of dbee")), "a .gz is read");
     assert!(ui.tag("dialog-tool").is_none(), "plain SQL needs no tool");
     assert!(ui.tag("dialog-tables-all").is_none(), "plain SQL lists no tables");
-    ui.click("dialog-into-replace");
-    ui.frame();
-    let sentence = ui.value("dialog-replace-sentence");
-    assert!(sentence.as_str().is_some_and(|s| s.starts_with("Drops the tables, views and functions this file makes in dbee")), "{sentence}");
-    let again = ui.value("dialog-replace-again");
-    assert!(again.as_str().is_some_and(|a| a.starts_with("Dropped and made again from the file, with their rows: public.customers")), "{again}");
-    assert_eq!(ui.value("dialog-replace-new"), json!("Made new: public.invoices."));
-    assert_eq!(
-        ui.value("dialog-replace-lost"),
-        json!(
-            "Made again as you, so these lose their owner and grants here: public.orders (owner app_owner; grants reporting SELECT, reporting UPDATE (status)) and public.order_total(integer) (owner app_owner)."
-        )
-    );
-    assert_eq!(ui.value("dialog-replace-on-now"), json!("On these tables now. After the replace only what the file makes is there:"));
-    assert_eq!(ui.value("dialog-replace-triggers"), json!("Triggers: orders_stamp on public.orders."));
-    assert!(ui.tag("dialog-replace-kept").is_none(), "nothing is said to be kept that the engine did not say");
-    assert_eq!(ui.value("dialog-ok"), json!({ "label": "Replace", "style": "danger" }));
-    ui.focus("dialog-file");
-    ui.key("Enter");
-    ui.frame();
-    ui.frame();
-    assert_eq!(dialog(&mut ui), json!("importDatabase"), "Enter does not press REPLACE");
-    ui.focus("dialog-ok");
-    ui.key("Enter");
-    ui.frame();
-    assert!(dialog(&mut ui).is_null(), "REPLACE with the keyboard on it runs");
-}
-
-/// Import Database… ▸ REPLACE with a whole plain dump on PostgreSQL, at 1280 × 800 and 640 × 420:
-/// what goes with the replaced tables and the file does not make again (the fake's comment and
-/// policy) is said in the engine's words, a line for each kind, and REPLACE comes on, by Page
-/// Down, only once each line has been in the body's view.
-#[test]
-fn a_whole_replace_says_what_goes_with_its_tables_and_the_file_does_not_make_again() {
-    let db = dbee_testkit::require_testdb!();
-    let comment = json!("The comment on public.orders goes with the table, and the file does not make it again.");
-    let policy = json!("The policy orders_by_owner on public.orders goes with the table, and the file does not make it again.");
-    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
-        let mut ui = Ui::connected_in(db, size);
-        ui.execute("test.fakeTransfer", json!({}));
-        import_dialog(&mut ui, "shop.sql");
-        ui.click("dialog-into-replace");
-        ui.until("REPLACE's sentence", |ui| ui.tag("dialog-replace-sentence").is_some());
-        ui.frame();
-        assert_eq!(ui.value("dialog-replace-gone-comments"), comment, "{size:?}");
-        assert_eq!(ui.value("dialog-replace-gone-policies"), policy, "{size:?}");
-        let mut shown = [false, false];
-        let mut on = false;
-        for _ in 0..30 {
-            let i = ui.inspect();
-            let view = body_view(&mut ui);
-            let at = |id: &str| -> Option<egui::Rect> {
-                let r = tag_in(&i, id).filter(|t| t.get("visible") != Some(&json!(false)))?.get("rect").cloned()?;
-                let n = |k: usize| r[k].as_f64().unwrap_or_default() as f32;
-                Some(egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3))))
-            };
-            for (s, id) in shown.iter_mut().zip(["dialog-replace-gone-comments", "dialog-replace-gone-policies"]) {
-                *s |= at(id).is_some_and(|r| view.expand(1.0).contains_rect(r));
-            }
-            on = tag_in(&i, "dialog-ok").is_some_and(|t| t.get("enabled") != Some(&json!(false)));
-            if on {
-                break;
-            }
-            press(&mut ui, "PageDown");
-        }
-        assert!(on, "{size:?}: REPLACE on once Page Down has brought everything into view");
-        assert_eq!(shown, [true, true], "{size:?}: REPLACE on before what goes was in view");
-    }
 }
 
 #[test]
@@ -2134,8 +2062,6 @@ fn an_incomplete_or_mismatched_file_says_why_under_file() {
     import_dialog(&mut ui, "cut.sql");
     assert_eq!(ui.value("dialog-file-error"), json!("This file is cut short: it lacks the last line pg_dump writes."));
     assert_eq!(ui.value("dialog-file-what-to-do"), json!("Export it again, or copy the whole file."));
-    ui.click("dialog-into-new");
-    ui.frame();
     assert!(!enabled(&mut ui, "dialog-ok"), "off for a cut file");
     ui.key("Escape");
     ui.frame();
@@ -2147,35 +2073,29 @@ fn an_incomplete_or_mismatched_file_says_why_under_file() {
 }
 
 #[test]
-fn a_database_import_runs_and_says_what_it_replaced() {
+fn a_database_import_runs_and_says_what_it_imported() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({ "ms": 800 }));
     import_dialog(&mut ui, "shop.sql");
-    ui.click("dialog-into-replace");
-    ui.frame();
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.frame();
-    assert!(dialog(&mut ui).is_null(), "REPLACE started it");
+    assert!(dialog(&mut ui).is_null(), "IMPORT started it");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(
-        ui.value("notice"),
-        json!("Replaced dbee from shop.sql: 3 objects dropped and made again, 1 made new."),
-        "the fake names 4 objects the file makes, 3 of which the database had"
-    );
+    assert_eq!(ui.value("notice"), json!("Imported into the new database dbee_2026_12_01."), "the name the file's facts suggested");
 }
 
 #[test]
-fn a_failed_database_import_says_nothing_was_changed() {
+fn a_failed_database_import_says_no_database_was_left_behind() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({ "ms": 400, "fail": { "code": "server" } }));
     import_dialog(&mut ui, "shop.sql");
-    ui.click("dialog-into-replace");
-    ui.frame();
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.until("the notice", |ui| ui.tag("notice").is_some());
-    assert_eq!(ui.value("notice"), json!("Role app_owner doesn't exist here: turn off Keep owners and grants. Nothing was changed."));
+    assert_eq!(ui.value("notice"), json!("Role app_owner doesn't exist here: turn off Keep owners and grants. No database was left behind."));
 }
 
 #[test]
@@ -2184,14 +2104,14 @@ fn a_database_import_shows_its_share_and_target_then_stops() {
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({ "ms": 60000, "stopMs": 1500 }));
     import_dialog(&mut ui, "shop.sql");
-    ui.click("dialog-into-replace");
-    ui.frame();
+    ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.until("IMPORTING in the footer", |ui| ui.tag("status-transfer").is_some() && ui.tag("status-cancel").is_some());
     let share = ui.value("status-transfer-share");
     assert!(share.as_str().is_some_and(|s| s.ends_with('%')), "a share from the start: {share}");
     let said = ui.value("status-transfer");
-    assert!(said.as_str().is_some_and(|s| s.starts_with("Importing shop.sql into dbee: ")), "the file and the database it goes into: {said}");
+    let into = "Importing shop.sql into dbee_2026_12_01: ";
+    assert!(said.as_str().is_some_and(|s| s.starts_with(into)), "the file and the new database it goes into: {said}");
     ui.click("status-cancel");
     ui.until("STOPPING", |ui| ui.tag("status-stopping").is_some());
     ui.until("the transfer gone", |ui| ui.tag("status-transfer").is_none());
@@ -2207,8 +2127,6 @@ fn a_pick_into_a_new_database_says_what_it_left_out() {
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
     import_dialog(&mut ui, "shop.dump");
-    ui.click("dialog-into-new");
-    ui.frame();
     let first = drawn_tables(&mut ui).into_iter().next().expect("the archive's tables listed");
     ui.click(&format!("dialog-tables-row-{first}"));
     ui.frame();
@@ -2229,11 +2147,8 @@ fn a_new_postgres_database_offers_open() {
     let mut ui = on_orders(db);
     ui.execute("test.fakeTransfer", json!({ "ms": 300 }));
     import_dialog(&mut ui, "shop.dump");
-    ui.click("dialog-into-new");
-    ui.frame();
-    // Each step says when it is the one that did not happen: INTO chosen, IMPORT on, the click
-    // started the import.
-    assert_eq!(ui.value("dialog-into"), json!("new"), "NEW DATABASE chosen");
+    // Each step says when it is the one that did not happen: IMPORT on, the click started the
+    // import.
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.frame();
@@ -2257,25 +2172,18 @@ fn a_missing_restore_tool_comes_first_in_the_small_window() {
     assert!(!enabled(&mut ui, "dialog-ok"));
 }
 
-/// Import Database's text line follows INTO: a new database on the connection, or the database
-/// REPLACE goes into; at 640 × 420 NEW DATABASE brings NAME into view above the buttons.
+/// Import Database's text line names a new database on the connection; at 640 × 420 NAME is in
+/// view above the buttons.
 #[test]
-fn the_import_dialogs_text_follows_into_and_name_is_in_view() {
+fn the_import_dialogs_text_names_a_new_database_and_name_is_in_view() {
     let db = dbee_testkit::require_testdb!();
     let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
     ui.execute("test.fakeTransfer", json!({}));
     import_dialog(&mut ui, "shop.dump");
-    ui.click("dialog-into-new");
-    ui.frame();
-    ui.frame();
     let text = ui.value("dialog-text");
     assert!(text.as_str().is_some_and(|t| t.starts_with("Into a new database on pg14, ")), "{text}");
     let (name, ok) = (ui.drawn("dialog-name"), ui.drawn("dialog-ok"));
     assert!(name.height() >= 27.0 && name.bottom() <= ok.top() - 20.0, "NAME whole, above the buttons' gap: {name:?}, {ok:?}");
-    ui.click("dialog-into-replace");
-    ui.frame();
-    let text = ui.value("dialog-text");
-    assert!(text.as_str().is_some_and(|t| t.starts_with("Into dbee on pg14, ")), "{text}");
 }
 
 /// `id`'s whole line shows above the dialog's buttons and their gap (tags are clipped to what
@@ -2286,10 +2194,9 @@ fn above_the_buttons(ui: &mut Ui, id: &str, line: f32) {
     assert!(r.bottom() <= ok.top() - 20.0, "`{id}` above the buttons' gap: {r:?}, {ok:?}");
 }
 
-/// Import Database… at 640 × 420: a refused file says why above the buttons. REPLACE chosen
-/// brings its sentence into view; the confirmation is taller than the body's view, so REPLACE
-/// stays off, and the line under the buttons says why, until every part of it has been in view:
-/// Page Down pages through it; Tab reaches the body after its last control, and Home goes back to FILE.
+/// Import Database… at 640 × 420: a refused file says why above the buttons. An archive's body
+/// is taller than its view: Tab goes through its controls, Keep owners and grants among them, to
+/// the body after its last control, and Home goes back to FILE.
 #[test]
 fn what_import_database_must_say_is_in_view_in_the_small_window() {
     let db = dbee_testkit::require_testdb!();
@@ -2300,141 +2207,15 @@ fn what_import_database_must_say_is_in_view_in_the_small_window() {
     ui.key("Escape");
     ui.frame();
     ui.execute("test.fakeTransfer", json!({}));
-    import_dialog(&mut ui, "shop.sql");
-    ui.click("dialog-into-replace");
-    let above = |ui: &mut Ui| {
-        ui.tag("dialog-replace-sentence").is_some() && rect(ui, "dialog-replace-sentence").bottom() <= rect(ui, "dialog-ok").top() - 20.0
-    };
-    ui.until("REPLACE's sentence in view", above);
-    above_the_buttons(&mut ui, "dialog-replace-sentence", 32.0);
-    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off while parts of what it replaces have not been in view");
-    assert_eq!(
-        ui.tag("dialog-note").map(|n| n["value"].clone()),
-        Some(json!("Scroll through what is replaced first.")),
-        "the line under the buttons says why"
-    );
-    let mut pages = 0;
-    while !enabled(&mut ui, "dialog-ok") && pages < 20 {
-        press(&mut ui, "PageDown");
-        pages += 1;
-    }
-    assert!(pages > 0 && enabled(&mut ui, "dialog-ok"), "REPLACE on once Page Down has brought every part into view ({pages} pages)");
-    assert_eq!(ui.tag("dialog-note"), None, "nothing under the buttons once REPLACE is on");
+    import_dialog(&mut ui, "shop.dump");
     let mut trail = Vec::new();
     while trail.last().map(String::as_str) != Some("dialog-body") && trail.len() < 40 {
         trail.push(press(&mut ui, "Tab"));
     }
     assert_eq!(trail.last().map(String::as_str), Some("dialog-body"), "Tab reaches the body: {trail:?}");
-    assert_eq!(trail.iter().rev().nth(1).map(String::as_str), Some("dialog-into-replace"), "the body after its last control: {trail:?}");
-    assert!(ui.tag("dialog-keep-owners").is_none(), "a replace makes what it replaces as you: no owners to keep");
+    assert!(trail.iter().any(|t| t == "dialog-keep-owners"), "Keep owners and grants before the body: {trail:?}");
     press(&mut ui, "Home");
     above_the_buttons(&mut ui, "dialog-file", 16.0);
-    assert!(enabled(&mut ui, "dialog-ok"), "what has been in view for this answer stays counted");
-}
-
-/// Import Database… with a file of rows whose replace two other tables' foreign keys refuse:
-/// REPLACE stays off. At 1280 × 800 the keys' line is in view and nothing under the buttons says
-/// it again; at 640 × 420 the line under the buttons points to it while it is out of view, and
-/// Page Down brings it whole into view, wrapped inside the body. The line that says how to read
-/// the file again is there.
-#[test]
-fn a_rows_replace_refused_for_outside_keys_is_paged_to_in_the_small_window() {
-    let db = dbee_testkit::require_testdb!();
-    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
-        let mut ui = Ui::connected_in(db, size);
-        ui.execute("test.fakeTransfer", json!({ "facts": "rowsRefused" }));
-        import_dialog(&mut ui, "rows.sql");
-        ui.click("dialog-into-replace");
-        ui.until("the keys' line", |ui| ui.tag("dialog-replace-keys").is_some());
-        assert_eq!(
-            ui.value("dialog-replace-keys"),
-            json!(
-                "The foreign keys public.invoices.invoices_order_id_fkey (on public.orders) and public.returns.returns_order_id_fkey (on public.orders) reference tables whose rows the file replaces: a file of rows replaces only tables no other table references."
-            ),
-            "{size:?}"
-        );
-        assert!(ui.tag("dialog-replace-reread").is_some(), "{size:?}: how to read the file again");
-        // The keys' line above is the first read's: choosing REPLACE while it refuses reads the
-        // file again, and until that answer (the fake's takes 150 ms) REPLACE is off for the read.
-        if size.y > 420.0 {
-            let start = std::time::Instant::now();
-            while start.elapsed() < std::time::Duration::from_secs(1) {
-                ui.frame();
-                assert_eq!(ui.tag("dialog-note"), None, "{size:?}: the keys' line in view, nothing under the buttons");
-                assert!(!enabled(&mut ui, "dialog-ok"), "{size:?}: REPLACE off for the keys");
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            continue;
-        }
-        ui.until("the answer of the read REPLACE started, under the buttons", |ui| {
-            wheel(ui, 40.0);
-            ui.tag("dialog-note").is_some()
-        });
-        let keys = reason_pointed_to(&mut ui, "dialog-replace-keys", "Other tables' foreign keys keep Replace off: scroll down.");
-        assert!(keys.height() > 20.0, "the keys' line wraps inside the body: {keys:?}");
-    }
-}
-
-/// Unarmed on pg14 at 640 × 420: a rows replace that a rule refuses points to the rule's line
-/// under the buttons while it is out of view, until Page Down brings it whole into view.
-#[test]
-fn a_rule_out_of_view_is_pointed_to_under_the_buttons() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = rows_database(db, server);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(640.0, 420.0));
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-    choose_schema(&mut ui, "sc2");
-    ui.until("the rule", |ui| ui.tag("dialog-replace-rule").is_some());
-    reason_pointed_to(&mut ui, "dialog-replace-rule", "A rule keeps Replace off: scroll down.");
-}
-
-/// With the body wheeled to its top, `tag`'s line (what REPLACE is off for) is below the view and
-/// the line under the buttons says `words`; Page Down brings `tag`'s line whole into the body's
-/// view, inside its width, and the line under the buttons goes. REPLACE stays off throughout.
-/// The line's rect.
-fn reason_pointed_to(ui: &mut Ui, tag: &str, words: &str) -> egui::Rect {
-    for _ in 0..15 {
-        wheel(ui, 40.0);
-    }
-    for _ in 0..3 {
-        ui.frame();
-    }
-    // Whole: strictly inside the body's view (a line cut by the view is listed cut to its edge).
-    let whole = |ui: &mut Ui| {
-        let i = ui.inspect();
-        let at = |id: &str| {
-            tag_in(&i, id).filter(|t| t.get("visible") != Some(&json!(false))).and_then(|t| t.get("rect").cloned()).map(|r| {
-                let n = |k: usize| r[k].as_f64().unwrap_or_default() as f32;
-                egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3)))
-            })
-        };
-        match (at(tag), at("dialog-body")) {
-            (Some(r), Some(view)) if r.height() > 0.0 && r.top() > view.top() + 0.01 && r.bottom() < view.bottom() - 0.01 => {
-                Some(r).filter(|r| r.left() >= view.left() && r.right() <= view.right())
-            }
-            _ => None,
-        }
-    };
-    assert_eq!(whole(ui), None, "`{tag}` below the view at the body's top");
-    assert_eq!(ui.tag("dialog-note").map(|n| n["value"].clone()), Some(json!(words)), "the line under the buttons points to `{tag}`");
-    assert!(!enabled(ui, "dialog-ok"), "REPLACE off for `{tag}`");
-    let mut pages = 0;
-    while whole(ui).is_none() && pages < 20 {
-        press(ui, "PageDown");
-        assert!(!enabled(ui, "dialog-ok"), "REPLACE off for `{tag}`");
-        pages += 1;
-    }
-    let line = whole(ui).unwrap_or_else(|| panic!("`{tag}` whole in the body's view after {pages} Page Downs"));
-    ui.frame();
-    ui.frame();
-    assert_eq!(ui.tag("dialog-note"), None, "`{tag}` in view: nothing under the buttons says it again");
-    assert!(!enabled(ui, "dialog-ok"), "REPLACE off for `{tag}`");
-    line
 }
 
 /// The widget that has the keyboard, by its automation id (empty when none has it).
@@ -2452,8 +2233,8 @@ fn press(ui: &mut Ui, key: &str) -> String {
 }
 
 /// Import Database… by keys alone: the keyboard starts on FILE, a typed path is read, Tab goes
-/// in reading order (CHOOSE, INTO's segments, NAME, the check box, CANCEL, then the main
-/// button), Space chooses, and Enter on IMPORT runs it.
+/// in reading order (CHOOSE, NAME, the check box, CANCEL, then the main button), Space ticks the
+/// check box, and Enter on IMPORT runs it.
 #[test]
 fn import_database_is_driven_by_keys_alone() {
     let db = dbee_testkit::require_testdb!();
@@ -2466,12 +2247,12 @@ fn import_database_is_driven_by_keys_alone() {
     std::fs::write(&path, b"-- a dump\n").unwrap();
     ui.text(&path.display().to_string());
     ui.until("the file read", |ui| ui.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
-    assert_eq!(press(&mut ui, "Tab"), "dialog-choose");
-    assert_eq!(press(&mut ui, "Tab"), "dialog-into-new");
+    let trail: Vec<String> = (0..3).map(|_| press(&mut ui, "Tab")).collect();
+    assert_eq!(trail, ["dialog-choose", "dialog-name", "dialog-keep-owners"], "reading order");
     press(&mut ui, "Space");
-    assert_eq!(ui.value("dialog-into"), json!("new"), "Space chose NEW DATABASE");
-    let trail: Vec<String> = (0..5).map(|_| press(&mut ui, "Tab")).collect();
-    assert_eq!(trail, ["dialog-into-replace", "dialog-name", "dialog-keep-owners", "dialog-cancel", "dialog-ok"], "reading order");
+    assert_eq!(ui.value("dialog-keep-owners"), json!(true), "Space ticked Keep owners and grants");
+    let trail: Vec<String> = (0..2).map(|_| press(&mut ui, "Tab")).collect();
+    assert_eq!(trail, ["dialog-cancel", "dialog-ok"], "reading order");
     ui.key("Enter");
     ui.frame();
     ui.frame();
@@ -2577,7 +2358,6 @@ fn a_dump_imports_into_a_new_postgres_database_and_opens_there() {
             "Its statements run on pg14 with every right of the account dbee signs in as. Import only a file you trust, as you would run a program."
         )
     );
-    ui.click("dialog-into-new");
     ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
     assert_eq!(ui.value("dialog-name"), json!(name), "NAME: the engine's suggested name, the file's");
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
@@ -2606,7 +2386,6 @@ fn a_file_of_rows_only_is_refused_as_a_new_database_in_its_words() {
     import_file(&mut ui, &path);
     let facts = ui.value("dialog-file-facts");
     assert!(facts.as_str().is_some_and(|f| f.ends_with(" Data only.")), "{facts}");
-    ui.click("dialog-into-new");
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     let refused = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.contains("rows only")));
@@ -2643,7 +2422,6 @@ fn a_sqlite_dump_imports_into_a_new_file_and_opens_it() {
     ui.until("the export's notice", exported);
     import_file(&mut ui, &dump);
     assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
-    ui.click("dialog-into-new");
     ui.until("NEW FILE", |ui| ui.tag("dialog-target-file").is_some());
     let target = ui.home.home.join("files").join("copy.sqlite");
     ui.focus("dialog-target-file");
@@ -2840,7 +2618,6 @@ fn an_open_whose_export_outlives_the_wait_stays_on_the_old_database() {
     let path = ui.home.home.join(format!("{name}.sql"));
     std::fs::write(&path, format!("{PG_HEAD}CREATE TABLE public.parts (id integer);\n{PG_END}")).unwrap();
     import_file(&mut ui, &path);
-    ui.click("dialog-into-new");
     ui.until("IMPORT on", |ui| enabled(ui, "dialog-ok"));
     ui.click("dialog-ok");
     ui.until("OPEN", |ui| ui.tag("notice-action").is_some_and(|a| a["value"] == "Open"));
@@ -2894,7 +2671,6 @@ fn a_mysqldump_file_imports_into_a_new_mysql_or_mariadb_database() {
         import_file(&mut ui, &path);
         let facts = ui.value("dialog-file-facts");
         assert!(facts.as_str().is_some_and(|f| f.starts_with("Plain SQL of shop from MySQL 8.0.46")), "{name}: {facts}");
-        ui.click("dialog-into-new");
         ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
         ui.focus("dialog-name");
         ui.ctrl("A");
@@ -2958,7 +2734,6 @@ fn a_mariadb_dump_with_a_sequence_default_imports_and_says_the_default_reads_the
     ui.click("notice-close");
     ui.frame();
     import_file(&mut ui, &path);
-    ui.click("dialog-into-new");
     ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
     ui.focus("dialog-name");
     ui.ctrl("A");
@@ -3004,7 +2779,6 @@ fn a_mysqldump_file_of_two_databases_is_refused_in_the_engines_words() {
     )
     .unwrap();
     import_file(&mut ui, &path);
-    ui.click("dialog-into-new");
     ui.until("NAME", |ui| ui.tag("dialog-name").is_some());
     ui.focus("dialog-name");
     ui.ctrl("A");
@@ -3024,1430 +2798,4 @@ fn a_mysqldump_file_of_two_databases_is_refused_in_the_engines_words() {
     drop(ui);
     let left = dbee_testkit::mysql(server, &format!("SHOW DATABASES LIKE '{made}'")).unwrap();
     assert!(left.trim().is_empty(), "no database left: {left}");
-}
-
-// ---- Replace the rows of tables from a file of rows, unarmed --------------------------------
-
-/// A file of rows as dbee writes it: three rows of `orders` (partitioned: one in each partition)
-/// and `notes`, for the schema the import names.
-const ROWS_FILE: &str = "-- dbee rows export (PostgreSQL)\n\
-INSERT INTO \"orders\" (\"id\", \"at\", \"note\") VALUES\n  (CAST('10' AS integer), CAST('2025' AS integer), CAST('new' AS text)),\n  (CAST('11' AS integer), CAST('2026' AS integer), CAST('new' AS text));\n\
-INSERT INTO \"notes\" (\"id\", \"b\") VALUES\n  (CAST('20' AS integer), CAST('new' AS text));\n\
--- dbee rows export complete\n";
-
-/// A new database on `server` (dropped at the end) for [`ROWS_FILE`]: in `sc` the partitioned
-/// `orders` with two partitions, `notes` with a user's trigger and a policy, and `kept`, which the
-/// file does not name; in `sc2` the same tables, `notes` with a rule; in `sc3` the same tables,
-/// `notes` referenced by `refs`.
-fn rows_database(db: &'static dbee_testkit::TestDb, server: &'static dbee_testkit::Server) -> (String, dbee_testkit::DropAtEnd<'static>) {
-    let name = dbee_testkit::unique("m4_rows");
-    let guard = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
-    for sql in [
-        "CREATE SCHEMA sc",
-        "CREATE TABLE sc.orders (id int, at int, note text) PARTITION BY RANGE (at)",
-        "CREATE TABLE sc.orders_2025 PARTITION OF sc.orders FOR VALUES FROM (2025) TO (2026)",
-        "CREATE TABLE sc.orders_2026 PARTITION OF sc.orders FOR VALUES FROM (2026) TO (2027)",
-        "CREATE TABLE sc.notes (id int PRIMARY KEY, b text)",
-        "CREATE TABLE sc.kept (id int, b text)",
-        "CREATE FUNCTION sc.noop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$",
-        "CREATE TRIGGER audit_notes AFTER INSERT OR DELETE ON sc.notes FOR EACH ROW EXECUTE FUNCTION sc.noop()",
-        "ALTER TABLE sc.notes ENABLE ROW LEVEL SECURITY",
-        "CREATE POLICY own_rows ON sc.notes USING (id > 0)",
-        "INSERT INTO sc.orders VALUES (1, 2025, 'old'), (2, 2026, 'old')",
-        "INSERT INTO sc.notes VALUES (1, 'old')",
-        "INSERT INTO sc.kept VALUES (1, 'kept')",
-        "CREATE SCHEMA sc2",
-        "CREATE TABLE sc2.orders (id int, at int, note text)",
-        "CREATE TABLE sc2.notes (id int PRIMARY KEY, b text)",
-        "CREATE RULE keep_old AS ON DELETE TO sc2.notes DO INSTEAD NOTHING",
-        "INSERT INTO sc2.notes VALUES (5, 'sc2')",
-        "CREATE SCHEMA sc3",
-        "CREATE TABLE sc3.orders (id int, at int, note text)",
-        "CREATE TABLE sc3.notes (id int PRIMARY KEY, b text)",
-        "CREATE TABLE sc3.refs (id int REFERENCES sc3.notes (id))",
-        "INSERT INTO sc3.notes VALUES (7, 'sc3')",
-        "INSERT INTO sc3.refs VALUES (7)",
-    ] {
-        sql_on(db, server, &name, sql);
-    }
-    (name, guard)
-}
-
-/// The rows of every table of [`rows_database`], one line each, read on the server.
-fn every_table(db: &dbee_testkit::TestDb, server: &dbee_testkit::Server, name: &str) -> Vec<String> {
-    let tables = ["sc.orders_2025", "sc.orders_2026", "sc.notes", "sc.kept", "sc2.orders", "sc2.notes", "sc3.orders", "sc3.notes", "sc3.refs"];
-    tables
-        .iter()
-        .map(|t| format!("{t}: {}", sql_on(db, server, name, &format!("SELECT coalesce(string_agg(x::text, ' ' ORDER BY x::text), '') FROM {t} x"))))
-        .collect()
-}
-
-/// SCHEMA's list opened and `schema` picked from it.
-fn choose_schema(ui: &mut Ui, schema: &str) {
-    ui.click("dialog-schema");
-    ui.frame();
-    let item = (0..50).map(|i| format!("dialog-schema-{i}")).find(|id| ui.tag(id).is_some_and(|t| t["value"] == schema));
-    ui.click(&item.unwrap_or_else(|| panic!("`{schema}` in SCHEMA's list")));
-    ui.frame();
-}
-
-/// Unarmed on pg14 and the newest PostgreSQL: a file of rows into the open database. REPLACE
-/// shows SCHEMA on the connection's schema; picked, `sc` is asked of the engine, and every
-/// relation whose rows go (the partitions too), the user's trigger and the policy are on the
-/// screen before REPLACE is on. REPLACE: the notice counts them, the tables hold the file's rows,
-/// and every other table is as it was.
-#[test]
-fn a_rows_replace_lists_what_it_deletes_then_replaces_only_that() {
-    let db = dbee_testkit::require_testdb!();
-    for server in ["pg14", "pgnew"] {
-        let server = db.server(server).unwrap();
-        let (name, _drop) = rows_database(db, server);
-        let before = every_table(db, server, &name);
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        let facts = ui.value("dialog-file-facts");
-        assert!(facts.as_str().is_some_and(|f| f.ends_with("Data only.")), "{}: {facts}", server.name);
-        ui.click("dialog-into-replace");
-        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-        assert_eq!(ui.value("dialog-schema"), json!("public"), "{}: the connection's schema first", server.name);
-        choose_schema(&mut ui, "sc");
-        let all = json!(["sc.notes", "sc.orders", "sc.orders_2025", "sc.orders_2026"]);
-        ui.until("the relations of sc", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == all));
-        assert_eq!(
-            ui.value("dialog-replace-sentence"),
-            json!("Deletes every row of these 4 tables in sc and fills them from the file. Their structure stays.")
-        );
-        assert_eq!(ui.value("dialog-replace-triggers"), json!("These run for every row deleted and added: audit_notes on sc.notes."));
-        assert_eq!(
-            ui.value("dialog-replace-policies"),
-            json!("Row security is off for the import, so these policies don't apply: own_rows on sc.notes.")
-        );
-        replace_comes_on(&mut ui);
-        ui.click("dialog-ok");
-        let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
-        ui.until("the replace's notice", ended);
-        assert_eq!(ui.value("notice"), json!("Replaced the rows of 4 tables in sc from rows.sql: 3 rows."), "{}", server.name);
-        drop(ui);
-        let mut want = before.clone();
-        want[0] = "sc.orders_2025: (10,2025,new)".into();
-        want[1] = "sc.orders_2026: (11,2026,new)".into();
-        want[2] = "sc.notes: (20,new)".into();
-        assert_eq!(every_table(db, server, &name), want, "{}: the file's rows, and every other table as it was", server.name);
-    }
-}
-
-/// Unarmed on pg14 and the newest PostgreSQL: SCHEMA changed asks the engine again; a rule on a
-/// table whose rows go turns REPLACE off with the rule's sentence; a key from a table outside the
-/// file turns it off with the key's sentence in the import's words and what to do, and no table
-/// changed.
-#[test]
-fn a_rule_or_an_outside_key_stops_a_rows_replace_in_the_dialog() {
-    let db = dbee_testkit::require_testdb!();
-    for server in ["pg14", "pgnew"] {
-        let server = db.server(server).unwrap();
-        let (name, _drop) = rows_database(db, server);
-        let before = every_table(db, server, &name);
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-        choose_schema(&mut ui, "sc2");
-        ui.until("the rule", |ui| ui.tag("dialog-replace-rule").is_some());
-        assert_eq!(
-            ui.value("dialog-replace-rule"),
-            json!("A rule on sc2.notes (keep_old) changes what a delete does, so dbee won't replace it."),
-            "{}",
-            server.name
-        );
-        assert_eq!(ui.value("dialog-rows-of"), json!(["sc2.notes", "sc2.orders"]));
-        ui.frame();
-        assert!(!enabled(&mut ui, "dialog-ok"), "{}: REPLACE off for a rule", server.name);
-        choose_schema(&mut ui, "sc3");
-        ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
-        assert!(ui.tag("dialog-replace-rule").is_none(), "{}: no rule in sc3", server.name);
-        ui.until("the outside key", |ui| ui.tag("dialog-replace-keys").is_some());
-        assert_eq!(
-            ui.value("dialog-replace-keys"),
-            json!(
-                "The foreign key sc3.refs.refs_id_fkey references sc3.notes, whose rows the file replaces: a file of rows replaces only tables no other table references."
-            ),
-            "{}",
-            server.name
-        );
-        assert!(ui.tag("dialog-replace-kept").is_none(), "{}: no word of keys kept beside it", server.name);
-        ui.frame();
-        assert!(!enabled(&mut ui, "dialog-ok"), "{}: REPLACE off for an outside key", server.name);
-        assert_eq!(ui.value("dialog-schema"), json!("sc3"), "{}: as it was", server.name);
-        drop(ui);
-        assert_eq!(every_table(db, server, &name), before, "{}: no table changed", server.name);
-    }
-}
-
-/// Unarmed on pg14, at both sizes: REPLACE on for `public`'s 42 relations; a partition is added to
-/// `public.orders`; SCHEMA `other` is picked and `public` again before `other`'s answer. In no
-/// frame is REPLACE on unless SCHEMA shows `public` and the list is `public`'s new one (43); SCHEMA
-/// never moves by itself; pressed in the first frame it is on, the replace goes to `public`, and
-/// `other`, whose tables the file also fills, keeps its rows.
-#[test]
-fn a_schema_picked_back_waits_for_its_own_new_answer() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let (name, _drop) = wide_database(db, server);
-        sql_on(db, server, &name, "INSERT INTO other.notes VALUES (1, 'kept')");
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        replace_on_only_for(&mut ui, size, &wide_rows_of(), &at);
-        sql_on(db, server, &name, "CREATE TABLE public.orders_2040 PARTITION OF public.orders FOR VALUES FROM (2040) TO (2041)");
-        let mut now = wide_rows_of();
-        if let Some(all) = now.as_array_mut() {
-            all.push(json!("public.orders_2040"));
-        }
-        choose_schema(&mut ui, "other");
-        choose_schema(&mut ui, "public");
-        let mut pressed = false;
-        for f in 0..600 {
-            assert_eq!(ui.value("dialog-schema"), json!("public"), "{at} frame {f}: SCHEMA is the user's pick");
-            if enabled(&mut ui, "dialog-ok") {
-                assert_eq!(ui.value("dialog-rows-of"), now, "{at} frame {f}: REPLACE on only for public's new list");
-                ui.click("dialog-ok");
-                pressed = true;
-                break;
-            }
-            // Every part, and every row of the new list of 43 (longer than its frame at both
-            // sizes), must have been in view: page down to them, in the tall window once the line
-            // under the buttons says to.
-            if f % 5 == 4 && (size.y <= 500.0 || ui.tag("dialog-note").is_some()) {
-                ui.key("PageDown");
-            }
-            ui.frame();
-        }
-        assert!(pressed, "{at}: REPLACE on once public's new list was seen");
-        ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
-        assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."), "{at}");
-        drop(ui);
-        assert_eq!(sql_on(db, server, &name, "SELECT string_agg(id || ' ' || b, ',') FROM other.notes").trim(), "1 kept", "{at}: other as it was");
-    }
-}
-
-/// Unarmed on pg14: a replace refused before anything changed (the file sets a sequence `sc3` does
-/// not have, which only the import checks) brings the dialog back with the refusal, and the
-/// database may have changed since the list was read: the dialog reads the file again, REPLACE is
-/// off from the frame the dialog is back until that new answer's list has been brought into view
-/// and seen, at 1400 × 900 and at 640 × 420, and the refusal stays.
-#[test]
-fn a_refused_replace_reads_again_before_replace_is_on() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let (name, _drop) = rows_database(db, server);
-        // No key onto sc3.notes: the inspection refuses nothing.
-        sql_on(db, server, &name, "DROP TABLE sc3.refs");
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        let sets = "SELECT pg_catalog.setval('sc3.gone_seq', 1, true);\n-- dbee rows export complete";
-        std::fs::write(&path, ROWS_FILE.replace("-- dbee rows export complete", sets)).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-        choose_schema(&mut ui, "sc3");
-        ui.until("the relations of sc3", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == json!(["sc3.notes", "sc3.orders"])));
-        replace_comes_on(&mut ui);
-        ui.click("dialog-ok");
-        ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
-        let refusal = ui.value("dialog-refusal");
-        assert!(refusal.as_str().is_some_and(|r| r.contains("sc3.gone_seq")), "{at}: the engine's words: {refusal}");
-        assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
-        // On again only once the list read again has been whole in view, without a scroll by hand.
-        replace_on_only_for(&mut ui, size, &json!(["sc3.notes", "sc3.orders"]), &at);
-        assert_eq!(ui.value("dialog-schema"), json!("sc3"), "{at}");
-        assert!(ui.tag("dialog-refusal").is_some(), "{at}: the refusal stays");
-    }
-}
-
-/// Unarmed on pg14: the replace carries the token of the list the user saw. A partition added to
-/// `public.orders` after REPLACE turned on: the press is refused before anything changed, the
-/// dialog comes back saying the database changed and what is new, reads the file again, brings
-/// the new list (43) into view, at 1400 × 900 and at 640 × 420, and REPLACE waits for it; pressed
-/// then, the replace goes through.
-#[test]
-fn a_replace_of_a_database_changed_since_its_list_was_seen_comes_back_to_the_dialog() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let (name, _drop) = wide_database(db, server);
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        replace_on_only_for(&mut ui, size, &wide_rows_of(), &format!("{at}, before"));
-        sql_on(db, server, &name, "CREATE TABLE public.orders_2040 PARTITION OF public.orders FOR VALUES FROM (2040) TO (2041)");
-        ui.click("dialog-ok");
-        ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
-        let what = ui.value("dialog-refusal-what-to-do");
-        assert!(
-            what.as_str().is_some_and(|w| w.starts_with("New since it was read: table public.orders_2040.")
-                && w.ends_with("REPLACE waits until you have seen what it now replaces.")),
-            "{at}: {what}"
-        );
-        assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off in the frame the dialog is back");
-        let mut now = wide_rows_of();
-        if let Some(all) = now.as_array_mut() {
-            all.push(json!("public.orders_2040"));
-        }
-        replace_on_only_for(&mut ui, size, &now, &format!("{at}, after"));
-        ui.click("dialog-ok");
-        ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
-        assert_eq!(ui.value("notice"), json!("Replaced the rows of 43 tables in public from rows.sql: 3 rows."), "{at}");
-    }
-}
-
-/// Unarmed on pg14: a whole dump made with `--clean` replacing the open database of the test's
-/// own. REPLACE shows the whole replace's confirmation (no ROWS DELETED list, no SCHEMA): the
-/// sentence and what is dropped and made again, from the engine's answer; pressed, the
-/// replace runs and the table holds the file's rows.
-#[test]
-fn a_whole_clean_dump_replaces_the_open_database_through_its_own_confirmation() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let name = dbee_testkit::unique("m4_whole");
-    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
-    sql_on(db, server, &name, "CREATE TABLE public.parts (id integer, label text)");
-    sql_on(db, server, &name, "INSERT INTO public.parts VALUES (9, 'old')");
-    let size = egui::vec2(1400.0, 900.0);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-    let path = ui.home.home.join("whole.sql");
-    let body = "DROP TABLE public.parts;\nCREATE TABLE public.parts (id integer, label text);\nCOPY public.parts (id, label) FROM stdin;\n1\tbolt\n2\tnut\n\\.\n";
-    std::fs::write(&path, format!("{PG_HEAD}{body}{PG_END}")).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some() || ui.tag("dialog-rows-of").is_some());
-    assert!(ui.tag("dialog-rows-of").is_none() && ui.tag("dialog-schema").is_none(), "not a replace of rows");
-    assert_eq!(ui.value("dialog-replace-again"), json!("Dropped and made again from the file, with their rows: public.parts."));
-    replace_comes_on(&mut ui);
-    ui.click("dialog-ok");
-    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
-    ui.until("the replace's notice", ended);
-    let said = ui.value("notice");
-    let head = format!("Replaced {name} from whole.sql: ");
-    assert!(said.as_str().is_some_and(|s| s.starts_with(&head) && s.contains("dropped and made again")), "{said}");
-    drop(ui);
-    assert_eq!(sql_on(db, server, &name, "SELECT string_agg(id || ' ' || label, ',' ORDER BY id) FROM public.parts").trim(), "1 bolt,2 nut");
-}
-
-/// Unarmed on pg14: a trigger, a rule and a policy made on a table after its dump was taken are
-/// named in the whole replace's confirmation, with the sentence that only what the file makes is
-/// there after the replace; REPLACE waits until they have been in view, and pressed, it runs.
-#[test]
-fn a_whole_replace_names_the_triggers_rules_and_policies_on_its_tables() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let name = dbee_testkit::unique("m4_whole");
-    let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
-    sql_on(db, server, &name, "CREATE TABLE public.parts (id integer, label text)");
-    sql_on(db, server, &name, "CREATE FUNCTION public.stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$");
-    sql_on(db, server, &name, "CREATE TRIGGER parts_stamp BEFORE INSERT ON public.parts FOR EACH ROW EXECUTE FUNCTION public.stamp()");
-    sql_on(db, server, &name, "CREATE RULE parts_keep AS ON DELETE TO public.parts DO INSTEAD NOTHING");
-    sql_on(db, server, &name, "CREATE POLICY parts_seen ON public.parts USING (true)");
-    let size = egui::vec2(1400.0, 900.0);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-    let path = ui.home.home.join("whole.sql");
-    let body = "DROP TABLE public.parts;\nCREATE TABLE public.parts (id integer, label text);\n";
-    std::fs::write(&path, format!("{PG_HEAD}{body}{PG_END}")).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some());
-    assert_eq!(ui.value("dialog-replace-on-now"), json!("On these tables now. After the replace only what the file makes is there:"));
-    assert_eq!(ui.value("dialog-replace-triggers"), json!("Triggers: parts_stamp on public.parts."));
-    assert_eq!(ui.value("dialog-replace-rules"), json!("Rules: parts_keep on public.parts."));
-    assert_eq!(ui.value("dialog-replace-policies"), json!("Policies: parts_seen on public.parts."));
-    replace_comes_on(&mut ui);
-    let policies = rect(&mut ui, "dialog-replace-policies");
-    assert!(policies.top() >= 0.0 && policies.bottom() <= size.y, "the last line in view: {policies:?}");
-    ui.click("dialog-ok");
-    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
-    ui.until("the replace's notice", ended);
-    let said = ui.value("notice");
-    let head = format!("Replaced {name} from whole.sql: ");
-    assert!(said.as_str().is_some_and(|s| s.starts_with(&head) && s.contains("dropped and made again")), "{said}");
-}
-
-/// Unarmed, at 640 × 420: once the engine has answered for the schema picked, the sentence and
-/// the list of what goes come into view, so REPLACE turns on without a scroll by hand; the box
-/// for owners, which a replace of rows does not use, is not drawn.
-#[test]
-fn a_rows_replace_brings_its_list_into_view_in_the_small_window() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = rows_database(db, server);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(640.0, 420.0));
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-    choose_schema(&mut ui, "sc");
-    ui.until("the relations of sc", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"].as_array().is_some_and(|a| a.len() == 4)));
-    for _ in 0..5 {
-        ui.frame();
-    }
-    let list = rect(&mut ui, "dialog-rows-of");
-    assert!(list.top() >= 0.0 && list.bottom() <= 420.0, "the list in view: {list:?}");
-    // Every line under the list counts, as the list does: REPLACE is off until each has been in view.
-    let (kept, ok) = (rect(&mut ui, "dialog-replace-kept"), rect(&mut ui, "dialog-ok"));
-    let kept_seen = kept.height() >= 15.0 && kept.bottom() <= ok.top() - 20.0;
-    assert!(kept_seen || !enabled(&mut ui, "dialog-ok"), "REPLACE off while the line under the list has not been in view: {kept:?}");
-    let mut pages = 0;
-    while !enabled(&mut ui, "dialog-ok") && pages < 10 {
-        press(&mut ui, "PageDown");
-        pages += 1;
-    }
-    assert!(enabled(&mut ui, "dialog-ok"), "REPLACE on once every part has been in view ({pages} pages)");
-    assert!(ui.tag("dialog-keep-owners").is_none(), "no owners for rows");
-}
-
-/// A new database on pg14 (dropped at the end) for [`ROWS_FILE`]: in `public`, the connection's
-/// schema, `orders` with 40 partitions and `notes` (42 relations whose rows go); in `other`,
-/// `orders` and `notes` unpartitioned (2).
-fn wide_database(db: &'static dbee_testkit::TestDb, server: &'static dbee_testkit::Server) -> (String, dbee_testkit::DropAtEnd<'static>) {
-    let name = dbee_testkit::unique("m4_rows");
-    let guard = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-    dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
-    sql_on(db, server, &name, "CREATE TABLE public.orders (id int, at int, note text) PARTITION BY RANGE (at)");
-    for year in 2000..2040 {
-        sql_on(
-            db,
-            server,
-            &name,
-            &format!("CREATE TABLE public.orders_{year} PARTITION OF public.orders FOR VALUES FROM ({year}) TO ({})", year + 1),
-        );
-    }
-    for sql in [
-        "CREATE TABLE public.notes (id int PRIMARY KEY, b text)",
-        "CREATE SCHEMA other",
-        "CREATE TABLE other.orders (id int, at int, note text)",
-        "CREATE TABLE other.notes (id int PRIMARY KEY, b text)",
-    ] {
-        sql_on(db, server, &name, sql);
-    }
-    (name, guard)
-}
-
-/// The 42 relations of [`wide_database`]'s `public` whose rows [`ROWS_FILE`] replaces.
-fn wide_rows_of() -> Json {
-    let mut all = vec!["public.notes".to_owned(), "public.orders".to_owned()];
-    all.extend((2000..2040).map(|y| format!("public.orders_{y}")));
-    json!(all)
-}
-
-/// Frames until REPLACE is on, paging down while the line under the buttons says to; in every
-/// frame it is on, ROWS DELETED lists exactly `want` and lies whole inside the window.
-fn replace_on_only_for(ui: &mut Ui, size: egui::Vec2, want: &Json, at: &str) {
-    // Pages down to the body's end, then up, as a user who reads the line does: a refusal that
-    // came back with the dialog may have left the sentence above the view.
-    let mut key = "PageDown";
-    let mut was: Option<(Json, Option<Json>)> = None;
-    // The last row of ROWS DELETED that has been whole in its view, for the list on the screen.
-    let mut furthest: Option<(Json, u64)> = None;
-    ui.until(&format!("REPLACE on ({at})"), |ui| {
-        let on = enabled(ui, "dialog-ok");
-        if let (Some(list), Some((_, last))) = (ui.tag("dialog-rows-of"), rows_in_view(ui)) {
-            let before = furthest.take().filter(|(l, _)| *l == list["value"]).map_or(0, |(_, n)| n);
-            furthest = Some((list["value"].clone(), before.max(last)));
-        }
-        if on {
-            let list = ui.tag("dialog-rows-of").unwrap_or_else(|| panic!("{at}: REPLACE on without ROWS DELETED"));
-            assert_eq!(&list["value"], want, "{at}: REPLACE on for another list");
-            if size.y > 500.0 {
-                let r = rect(ui, "dialog-rows-of");
-                assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{at}: REPLACE on with the list out of view: {r:?}");
-            }
-            if let Some((_, last)) = &furthest {
-                let n = want.as_array().map_or(0, Vec::len) as u64;
-                assert_eq!(last + 1, n.max(1), "{at}: REPLACE on before the list's last row was in its view");
-            }
-        } else if ui.tag("dialog-note").is_some() {
-            // The line under the buttons says to scroll through what is replaced. Page Down
-            // steps through ROWS DELETED too, which leaves the sentence where it is.
-            let now = ui.tag("dialog-replace-sentence").map(|t| (t["rect"].clone(), ui.tag("dialog-rows-of-view").map(|v| v["value"].clone())));
-            if was.is_some() && now == was {
-                key = if key == "PageDown" { "PageUp" } else { "PageDown" };
-            }
-            was = now;
-            ui.key(key);
-        }
-        on
-    });
-}
-
-/// The first and the last row of ROWS DELETED whole in its view in the last frame, as the window
-/// tags them; `None` while the list is not drawn.
-fn rows_in_view(ui: &mut Ui) -> Option<(u64, u64)> {
-    let v = ui.tag("dialog-rows-of-view")?["value"].clone();
-    Some((v["first"].as_u64()?, v["last"].as_u64()?))
-}
-
-const SIZES: [egui::Vec2; 2] = [egui::vec2(1400.0, 900.0), egui::vec2(640.0, 420.0)];
-
-/// Unarmed on pg14, at 1280 × 800 and at 640 × 420: ROWS DELETED with 42 relations, longer than
-/// its frame, counts as read only once every row has been whole in its view for this answer. The
-/// sentence, the frame and the kept line each whole in view, the body wheeled down and up off the
-/// list, leave REPLACE off with the line that says to scroll; the list wheeled to its last row
-/// turns it on.
-#[test]
-fn a_rows_replace_list_longer_than_its_frame_is_read_only_to_its_last_row() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    let all = wide_rows_of();
-    let n = all.as_array().map_or(0, Vec::len) as u64;
-    for size in [egui::vec2(1280.0, 800.0), egui::vec2(640.0, 420.0)] {
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == all));
-        for id in ["dialog-replace-sentence", "dialog-rows-of", "dialog-replace-kept"] {
-            whole_in_view(&mut ui, id);
-        }
-        for dy in std::iter::repeat_n(-40.0, 15).chain(std::iter::repeat_n(40.0, 15)) {
-            wheel(&mut ui, dy);
-        }
-        whole_in_view(&mut ui, "dialog-rows-of");
-        for _ in 0..3 {
-            ui.frame();
-        }
-        assert!(!enabled(&mut ui, "dialog-ok"), "{size:?}: REPLACE on while most of ROWS DELETED was never in view");
-        assert!(ui.tag("dialog-note").is_some(), "{size:?}: REPLACE off without the line that says to scroll");
-        // The wheel over the list, a row at a time, to its end.
-        let mut furthest = 0;
-        let mut on = false;
-        for _ in 0..200 {
-            wheel_list(&mut ui);
-            // Both read from one drawn frame: egui spreads a wheel turn over the frames after
-            // it, so the list may move on between two reads.
-            let i = ui.inspect();
-            if let Some(last) = tag_in(&i, "dialog-rows-of-view").and_then(|t| t["value"]["last"].as_u64()) {
-                furthest = furthest.max(last);
-            }
-            on = tag_in(&i, "dialog-ok").is_some_and(|t| t.get("enabled") != Some(&json!(false)));
-            if on {
-                break;
-            }
-        }
-        assert!(on, "{size:?}: REPLACE still off with ROWS DELETED wheeled to its end");
-        assert_eq!(furthest + 1, n, "{size:?}: REPLACE on before the last row of ROWS DELETED was in its view");
-    }
-}
-
-/// Unarmed on pg14 at 1280 × 800: ROWS DELETED wheeled to its end beside SCHEMA's list, open over
-/// the body, counts no row as seen, as rows pass under the open list: REPLACE stays off, also
-/// once the list is closed, and the line under the buttons says to scroll; the rows wheeled
-/// through again with nothing open turn it on.
-#[test]
-fn rows_wheeled_past_while_a_list_is_open_over_the_body_are_not_seen() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    let all = wide_rows_of();
-    let n = all.as_array().map_or(0, Vec::len) as u64;
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1280.0, 800.0));
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == all));
-    for id in ["dialog-replace-sentence", "dialog-rows-of", "dialog-replace-kept"] {
-        whole_in_view(&mut ui, id);
-    }
-    ui.click("dialog-schema");
-    ui.frame();
-    let mut open = egui::Rect::NOTHING;
-    let mut shown = None;
-    for i in 0..50 {
-        let id = format!("dialog-schema-{i}");
-        if let Some(t) = ui.tag(&id) {
-            if t["value"] == json!("public") {
-                shown = Some(id.clone());
-            }
-            open = open.union(rect(&mut ui, &id));
-        }
-    }
-    let shown = shown.unwrap_or_else(|| panic!("`public` in SCHEMA's open list"));
-    // A point of ROWS DELETED beside the open list, its frame's margin left out.
-    let list = rect(&mut ui, "dialog-rows-of");
-    let over = open.expand(12.0);
-    let corners =
-        [list.right_bottom() + egui::vec2(-12.0, -4.0), list.left_bottom() + egui::vec2(12.0, -4.0), list.right_top() + egui::vec2(-12.0, 4.0)];
-    let beside = corners.into_iter().find(|p| !over.contains(*p)).unwrap_or_else(|| panic!("ROWS DELETED {list:?} all under the open list {over:?}"));
-    let turn = |ui: &mut Ui, dy: f32| {
-        ui.hover(beside);
-        ui.frame_with(vec![egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, dy),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-    };
-    let row = dbee_ui_egui::theme::size::CHECK_LIST_ROW_H;
-    let mut furthest = 0;
-    for _ in 0..200 {
-        turn(&mut ui, -row);
-        // Read from one drawn frame: egui spreads a wheel turn over the frames after it.
-        let i = ui.inspect();
-        if let Some(last) = tag_in(&i, "dialog-rows-of-view").and_then(|t| t["value"]["last"].as_u64()) {
-            furthest = furthest.max(last);
-        }
-        if furthest + 1 == n {
-            break;
-        }
-    }
-    assert_eq!(furthest + 1, n, "ROWS DELETED wheeled to its last row beside SCHEMA's open list");
-    assert!(ui.tag(&shown).is_some(), "SCHEMA's list still open");
-    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE on for rows that passed while a list was open over the body");
-    ui.click(&shown);
-    for _ in 0..3 {
-        ui.frame();
-    }
-    assert!(ui.tag(&shown).is_none(), "SCHEMA's list closed");
-    assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE on, the list closed, for rows that passed only under it");
-    assert_eq!(ui.tag("dialog-note").map(|n| n["value"].clone()), Some(json!("Scroll through what is replaced first.")), "the line says why");
-    let mut on = false;
-    for _ in 0..200 {
-        turn(&mut ui, row);
-        let i = ui.inspect();
-        on = tag_in(&i, "dialog-ok").is_some_and(|t| t.get("enabled") != Some(&json!(false)));
-        if on {
-            break;
-        }
-    }
-    assert!(on, "REPLACE still off with ROWS DELETED wheeled through with nothing open");
-}
-
-/// Unarmed on pg14: a list of what goes that is longer than its frame (42 relations) shows half
-/// of the row after its last whole one, at 1400 × 900 (6 rows) and at 640 × 420 (3 rows); Page
-/// Down alone steps into the list and through it, and REPLACE turns on only once its last row has
-/// been whole in its view.
-#[test]
-fn a_long_rows_replace_list_shows_that_it_goes_on() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    let row = dbee_ui_egui::theme::size::ROW_H;
-    for (size, rows) in SIZES.into_iter().zip([6.5, 3.5]) {
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()));
-        // Measured once the list's frame is whole in the body's view: a list cut by the view's
-        // edge would measure short.
-        let list = whole_in_view(&mut ui, "dialog-rows-of");
-        assert_eq!(list.height(), rows * row + 2.0, "{size:?}: {rows} rows show: {list:?}");
-        replace_on_only_for(&mut ui, size, &wide_rows_of(), &format!("{size:?}"));
-    }
-}
-
-/// The view of the dialog's body: its scrolling rect when it scrolls, else the window.
-fn body_view(ui: &mut Ui) -> egui::Rect {
-    let n = |r: &Json, i: usize| r[i].as_f64().unwrap_or_default() as f32;
-    match ui.tag("dialog-body").and_then(|t| t.get("rect").cloned()) {
-        Some(r) => egui::Rect::from_min_size(egui::pos2(n(&r, 0), n(&r, 1)), egui::vec2(n(&r, 2), n(&r, 3))),
-        None => egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10_000.0, 10_000.0)),
-    }
-}
-
-/// One wheel turn of `dy` points over the dialog's body (down is negative), off the ROWS DELETED
-/// list, which scrolls by itself.
-fn wheel(ui: &mut Ui, dy: f32) {
-    let view = body_view(ui);
-    let mut at = view.center();
-    if let Some(list) = ui.tag("dialog-rows-of").filter(|t| t.get("visible") != Some(&json!(false))).map(|_| rect(ui, "dialog-rows-of"))
-        && list.contains(at)
-    {
-        at.y = if list.top() - view.top() > view.bottom() - list.bottom() { view.top() + 3.0 } else { view.bottom() - 3.0 };
-    }
-    ui.hover(at);
-    ui.frame_with(vec![egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, dy),
-        phase: egui::TouchPhase::Move,
-        modifiers: egui::Modifiers::NONE,
-    }]);
-}
-
-/// One wheel turn of a row down over the ROWS DELETED list.
-fn wheel_list(ui: &mut Ui) {
-    let at = rect(ui, "dialog-rows-of").center();
-    ui.hover(at);
-    ui.frame_with(vec![egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -dbee_ui_egui::theme::size::CHECK_LIST_ROW_H),
-        phase: egui::TouchPhase::Move,
-        modifiers: egui::Modifiers::NONE,
-    }]);
-}
-
-/// The rect of `id` once it lies whole in the body's view, the body wheeled towards it a little at a time.
-fn whole_in_view(ui: &mut Ui, id: &str) -> egui::Rect {
-    for _ in 0..80 {
-        // Read from one drawn frame.
-        let i = ui.inspect();
-        let at = |id: &str| {
-            tag_in(&i, id).and_then(|t| t.get("rect").cloned()).map(|r| {
-                let n = |k: usize| r[k].as_f64().unwrap_or_default() as f32;
-                egui::Rect::from_min_size(egui::pos2(n(0), n(1)), egui::vec2(n(2), n(3)))
-            })
-        };
-        // A row of a list below the view may not be listed at all.
-        let Some(r) = at(id) else {
-            wheel(ui, -40.0);
-            continue;
-        };
-        let view = at("dialog-body").unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10_000.0, 10_000.0)));
-        let visible = tag_in(&i, id).is_some_and(|t| t.get("visible") != Some(&json!(false)));
-        // A part in view is listed cut to the view, ending on its edge: whole only when it ends
-        // short of both edges, by any amount (the last line of the body may end 0.4 short of
-        // it, all the body can scroll).
-        if visible && r.height() > 0.0 && r.top() > view.top() + 0.01 && r.bottom() < view.bottom() - 0.01 {
-            return r;
-        }
-        let down = r.center().y > view.center().y;
-        wheel(ui, if down { -12.0 } else { 12.0 });
-    }
-    let i = ui.inspect();
-    let said = |id: &str| tag_in(&i, id).map(|t| (t.get("rect").cloned(), t.get("visible").cloned()));
-    panic!("{id} never whole in the body's view: {:?} in the body {:?}; ROWS DELETED {:?}", said(id), said("dialog-body"), said("dialog-rows-of"))
-}
-
-/// The top of `id` as drawn: where it is when out of view, the part in view else.
-fn top_of(ui: &mut Ui, id: &str) -> f32 {
-    rect(ui, id).top()
-}
-
-/// Unarmed on pg14, at 640 × 420: the confirmation of a rows replace is taller than the body's
-/// view, so the view is put at its sentence once; a user who wheels away at once, from the frame
-/// REPLACE is chosen on, is never pulled back, and REPLACE comes on once every part, and every
-/// row of ROWS DELETED, has been whole in view, in the order the user scrolled through them.
-#[test]
-fn a_rows_replace_scrolled_away_at_once_stays_where_the_user_put_it() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    let size = egui::vec2(640.0, 420.0);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    // A wheel turn down in every frame from the choice on, until some frames after the answer.
-    let mut after = None;
-    let mut last: Option<f32> = None;
-    for f in 0..400 {
-        wheel(&mut ui, -20.0);
-        if ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()) {
-            let at = after.get_or_insert(f);
-            if f >= *at + 8 {
-                break;
-            }
-        }
-        if let Some(top) = ui.tag("dialog-replace-sentence").map(|_| top_of(&mut ui, "dialog-replace-sentence")) {
-            if let Some(was) = last {
-                assert!(top <= was + 0.5, "frame {f}: the view moved back up by itself: the sentence from {was} to {top}");
-            }
-            last = Some(top);
-        }
-    }
-    assert!(after.is_some(), "the answer for public");
-    let kept_at = top_of(&mut ui, "dialog-replace-kept");
-    for f in 0..20 {
-        ui.frame();
-        assert_eq!(top_of(&mut ui, "dialog-replace-kept"), kept_at, "still frame {f}: the view stays where the user put it");
-    }
-    // Back up to the sentence, then down a notch at a time, and ROWS DELETED a row at a time
-    // while its frame is whole in view: on once each part and each row has been whole in view.
-    for _ in 0..20 {
-        wheel(&mut ui, 120.0);
-    }
-    let mut on = false;
-    for _ in 0..300 {
-        if enabled(&mut ui, "dialog-ok") {
-            on = true;
-            break;
-        }
-        let view = body_view(&mut ui);
-        let list = rect(&mut ui, "dialog-rows-of");
-        if view.contains_rect(list) && rows_in_view(&mut ui).is_some_and(|(_, last)| last + 1 < wide_rows_of().as_array().map_or(0, Vec::len) as u64)
-        {
-            wheel_list(&mut ui);
-        } else {
-            wheel(&mut ui, -15.0);
-        }
-    }
-    assert!(on, "REPLACE on once every part has been whole in view");
-}
-
-/// Unarmed on pg14, at 640 × 420: with the keyboard in FILE, Page Down pages through a rows
-/// replace's confirmation a part at a time, as it does from the body: FILE keeps the keyboard and
-/// its path, the file is not read again, and REPLACE comes on by Page Down alone.
-#[test]
-fn page_down_in_file_pages_the_confirmation_and_leaves_file_as_it_was() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(640.0, 420.0));
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()));
-    for _ in 0..12 {
-        ui.frame();
-    }
-    // Back up to FILE at the top of the body, and the keyboard into it.
-    for _ in 0..20 {
-        wheel(&mut ui, 120.0);
-    }
-    ui.focus("dialog-file");
-    let (file, facts) = (ui.value("dialog-file"), ui.value("dialog-file-facts"));
-    let mut pages = 0;
-    // ROWS DELETED shows 3 of its 42 rows at a time, and is paged through too.
-    while !enabled(&mut ui, "dialog-ok") && pages < 40 {
-        assert_eq!(press(&mut ui, "PageDown"), "dialog-file", "page {pages}: FILE keeps the keyboard");
-        assert_eq!(ui.value("dialog-file"), file, "page {pages}: FILE's path as it was");
-        pages += 1;
-    }
-    assert!(enabled(&mut ui, "dialog-ok"), "REPLACE on by Page Down alone from FILE ({pages} pages)");
-    assert_eq!(ui.value("dialog-file-facts"), facts, "the file not read again");
-}
-
-/// Unarmed on pg14, at 1400 × 900 and 640 × 420: once a rows replace's answer is on the screen
-/// and nobody acts, the view settles within the frames it may take to put the sentence in view
-/// and then stays still, and the line under the buttons changes at most once (it never flickers).
-#[test]
-fn a_rows_replace_left_alone_settles_without_jitter() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    for size in SIZES {
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        let (mut tops, mut notes, mut after) = (Vec::new(), Vec::new(), None);
-        for f in 0..400 {
-            ui.frame();
-            if after.is_none() && ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()) {
-                after = Some(f);
-            }
-            if let Some(at) = after {
-                tops.push(top_of(&mut ui, "dialog-replace-sentence"));
-                notes.push(ui.tag("dialog-note").is_some());
-                if f >= at + 40 {
-                    break;
-                }
-            }
-        }
-        assert!(after.is_some(), "{size:?}: the answer for public");
-        assert!(tops[14..].iter().all(|t| *t == tops[14]), "{size:?}: the view still after it settled: {tops:?}");
-        let changes = notes.windows(2).filter(|w| w[0] != w[1]).count();
-        assert!(changes <= 1, "{size:?}: the line under the buttons flickers: {notes:?}");
-    }
-}
-
-/// The command line of `pg_dump` for `server`: the server's own major on pg14, else the newest
-/// installed, as the import reads it.
-fn pg_dump(db: &dbee_testkit::TestDb, server: &dbee_testkit::Server, name: &str, path: &std::path::Path, extra: &[&str]) {
-    let major = if server.name == "pg14" {
-        "14".to_owned()
-    } else {
-        let mut v: Vec<u32> = std::fs::read_dir("/usr/lib/postgresql").unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
-        v.sort();
-        v.last().unwrap().to_string()
-    };
-    let out = std::process::Command::new(format!("/usr/lib/postgresql/{major}/bin/pg_dump"))
-        .env("PGPASSWORD", &db.password)
-        .args(["--no-password", "-h", "127.0.0.1", "-p", &server.port.to_string(), "-U", "postgres", "-f"])
-        .arg(path)
-        .args(extra)
-        .arg(name)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-}
-
-/// Unarmed on pg14: a data-only archive and a gzipped archive, of which the engine cannot say
-/// what a replace would change (no `replaces`): under REPLACE the dialog says so, no sentence of
-/// what is replaced, and REPLACE stays off.
-#[test]
-fn an_archive_whose_replace_the_engine_cannot_read_keeps_replace_off() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    for kind in ["data-only", "gzipped"] {
-        let name = dbee_testkit::unique("m4_b1");
-        let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-        dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
-        sql_on(db, server, &name, "CREATE TABLE public.solo (x int)");
-        sql_on(db, server, &name, "INSERT INTO public.solo VALUES (1)");
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
-        let raw = ui.home.home.join("r.dump");
-        let path = if kind == "data-only" {
-            pg_dump(db, server, &name, &raw, &["-Fc", "--data-only"]);
-            raw
-        } else {
-            pg_dump(db, server, &name, &raw, &["-Fc"]);
-            let gz = ui.home.home.join("r.dump.gz");
-            let st = std::process::Command::new("sh").arg("-c").arg(format!("gzip -c '{}' > '{}'", raw.display(), gz.display())).status().unwrap();
-            assert!(st.success());
-            gz
-        };
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        ui.until("what REPLACE says", |ui| ui.tag("dialog-replace-unread").is_some() || enabled(ui, "dialog-ok"));
-        for f in 0..30 {
-            assert!(!enabled(&mut ui, "dialog-ok"), "{kind} frame {f}: REPLACE off without the engine's list");
-            ui.frame();
-        }
-        let why = ui.value("dialog-replace-unread");
-        assert!(why.as_str().is_some_and(|w| w.starts_with("dbee could not read what this file would replace in")), "{kind}: {why}");
-        assert!(ui.tag("dialog-replace-sentence").is_none(), "{kind}: nothing said of what it replaces");
-    }
-}
-
-/// The ticks the TABLES list shows, by its rows' tags, each row brought into view to be read.
-fn ticks(ui: &mut Ui, tables: &[&str]) -> Vec<Json> {
-    tables
-        .iter()
-        .map(|t| {
-            let row = format!("dialog-tables-row-{t}");
-            whole_in_view(ui, &row);
-            ui.tag(&row).map(|r| r["value"].clone()).unwrap_or(Json::Null)
-        })
-        .collect()
-}
-
-/// Unarmed on pg14, at both sizes: an archive with a table unticked under a new database; INTO
-/// switched to REPLACE shows every table ticked, and the list does not change by a click and the
-/// keyboard never reaches it; back to a new database the user's ticks are there again; REPLACE replaces the whole
-/// archive, as its lines say, the unticked table too.
-#[test]
-fn an_archive_replace_takes_every_table_whatever_was_ticked() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let tables = ["pick.a", "pick.b", "pick.c"];
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let name = dbee_testkit::unique("m4_b2");
-        let _drop = dbee_testkit::DropAtEnd::new(server, [format!("DATABASE IF EXISTS \"{name}\" WITH (FORCE)")]);
-        dbee_testkit::psql(server, &format!("CREATE DATABASE \"{name}\"")).unwrap();
-        sql_on(db, server, &name, "CREATE SCHEMA pick");
-        for t in tables {
-            sql_on(db, server, &name, &format!("CREATE TABLE {t} (x int)"));
-            sql_on(db, server, &name, &format!("INSERT INTO {t} VALUES (1)"));
-        }
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("pick.dump");
-        pg_dump(db, server, &name, &path, &["-Fc", "-n", "pick"]);
-        for t in tables {
-            sql_on(db, server, &name, &format!("INSERT INTO {t} VALUES (2)"));
-        }
-        import_file(&mut ui, &path);
-        whole_in_view(&mut ui, "dialog-into-new");
-        ui.click("dialog-into-new");
-        ui.frame();
-        whole_in_view(&mut ui, "dialog-tables-row-pick.b");
-        ui.click("dialog-tables-row-pick.b");
-        ui.frame();
-        assert_eq!(ticks(&mut ui, &tables), [json!(true), json!(false), json!(true)], "{at}: b unticked");
-        whole_in_view(&mut ui, "dialog-into-replace");
-        ui.click("dialog-into-replace");
-        ui.until("the engine's answer", |ui| ui.tag("dialog-replace-again").is_some());
-        assert_eq!(ticks(&mut ui, &tables), vec![json!(true); 3], "{at}: under REPLACE every table shows ticked");
-        assert!(ui.value("dialog-replace-again").as_str().is_some_and(|l| l.contains("pick.b")), "{at}: the lines name the unticked table");
-        whole_in_view(&mut ui, "dialog-tables-row-pick.b");
-        ui.click("dialog-tables-row-pick.b");
-        ui.frame();
-        assert_eq!(ticks(&mut ui, &tables), vec![json!(true); 3], "{at}: a click does not change the list");
-        for _ in 0..25 {
-            ui.key("Tab");
-            ui.frame();
-            let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
-            let focused = all.iter().find(|t| t["focused"] == true).and_then(|t| t["id"].as_str().map(str::to_owned)).unwrap_or_default();
-            assert!(
-                !focused.starts_with("dialog-tables-row-") && !focused.starts_with("dialog-tables"),
-                "{at}: the keyboard reaches no row of the list: {focused}"
-            );
-            if focused == "dialog-ok" || focused == "dialog-cancel" {
-                break;
-            }
-        }
-        whole_in_view(&mut ui, "dialog-into-new");
-        ui.click("dialog-into-new");
-        ui.frame();
-        assert_eq!(ticks(&mut ui, &tables), [json!(true), json!(false), json!(true)], "{at}: back to a new database, the user's ticks");
-        whole_in_view(&mut ui, "dialog-into-replace");
-        ui.click("dialog-into-replace");
-        ui.frame();
-        replace_comes_on(&mut ui);
-        ui.click("dialog-ok");
-        let ended = |ui: &mut Ui| {
-            ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing"))) || ui.tag("dialog-refusal").is_some()
-        };
-        ui.until("the replace's end", ended);
-        assert!(ui.tag("dialog-refusal").is_none(), "{at}: no refusal: {:?}", ui.tag("dialog-refusal"));
-        drop(ui);
-        for t in tables {
-            assert_eq!(
-                sql_on(db, server, &name, &format!("SELECT string_agg(x::text, ',' ORDER BY x) FROM {t}")).trim(),
-                "1",
-                "{at}: {t} as in the archive"
-            );
-        }
-    }
-}
-
-/// Unarmed on pg14: REPLACE chosen before the engine has read the file says the file is being
-/// read (nothing of what a whole dump would do), and REPLACE turns on only once the list the
-/// answer brings has been whole in view: having seen the screen before the answer counts for
-/// nothing.
-#[test]
-fn replace_chosen_before_the_file_is_read_waits_for_the_list_it_brings() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        menu(&mut ui, "File", "database.import");
-        ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
-        type_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        if ui.tag("dialog-file-facts").is_some_and(|t| t["value"] == "reading") {
-            assert!(ui.tag("dialog-replace-sentence").is_none(), "{at}: no sentence before the answer: {:?}", ui.tag("dialog-replace-sentence"));
-            assert!(ui.tag("dialog-replace-reading").is_some(), "{at}: the file is being read");
-        }
-        replace_on_only_for(&mut ui, size, &wide_rows_of(), &at);
-    }
-}
-
-/// Unarmed on pg14: once REPLACE is on for one list, picking another schema turns it off until
-/// that schema's list has been whole in view; another file typed into the same dialog does the
-/// same for its own list.
-#[test]
-fn another_schema_or_file_turns_replace_off_until_its_list_was_seen() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = wide_database(db, server);
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        replace_on_only_for(&mut ui, size, &wide_rows_of(), &at);
-        choose_schema(&mut ui, "other");
-        assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off once SCHEMA changed");
-        replace_on_only_for(&mut ui, size, &json!(["other.notes", "other.orders"]), &format!("{at}, other"));
-        let notes = ui.home.home.join("notes.sql");
-        let one = "-- dbee rows export (PostgreSQL)\nINSERT INTO \"notes\" (\"id\", \"b\") VALUES\n  (CAST('20' AS integer), CAST('new' AS text));\n-- dbee rows export complete\n";
-        std::fs::write(&notes, one).unwrap();
-        type_file(&mut ui, &notes);
-        assert!(!enabled(&mut ui, "dialog-ok"), "{at}: REPLACE off once another file is typed");
-        ui.until("notes.sql read", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"].as_array().is_some_and(|a| a.len() == 1)));
-        let list = ui.value("dialog-rows-of");
-        replace_on_only_for(&mut ui, size, &list, &format!("{at}, notes.sql"));
-    }
-}
-
-/// Unarmed on pg14, at 1400 × 900 and at 640 × 420: a replace of rows by keys alone. FILE typed
-/// and read, Tab reaches REPLACE (INTO), Space chooses it; from there Tab goes through what the
-/// confirmation holds to REPLACE (the main button), each control in view when it has the keyboard;
-/// Enter on REPLACE runs it, and the table holds the file's rows.
-#[test]
-fn a_rows_replace_is_driven_by_keys_alone() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    for size in SIZES {
-        let at = format!("{size:?}");
-        let (name, _drop) = wide_database(db, server);
-        let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), size);
-        let path = ui.home.home.join("rows.sql");
-        std::fs::write(&path, ROWS_FILE).unwrap();
-        menu(&mut ui, "File", "database.import");
-        ui.until("the import dialog", |ui| ui.tag("dialog-file").is_some());
-        assert_eq!(focused_id(&mut ui), "dialog-file", "{at}");
-        ui.text(&path.display().to_string());
-        ui.until("the file read", |ui| ui.tag("dialog-file-facts").is_some_and(|t| t["value"] != "reading"));
-        let mut trail = Vec::new();
-        while trail.last().map(String::as_str) != Some("dialog-into-replace") && trail.len() < 10 {
-            trail.push(press(&mut ui, "Tab"));
-        }
-        assert_eq!(trail.last().map(String::as_str), Some("dialog-into-replace"), "{at}: REPLACE (INTO) reached: {trail:?}");
-        press(&mut ui, "Space");
-        assert_eq!(ui.value("dialog-into"), json!("replace"), "{at}: Space chose REPLACE");
-        ui.until("the relations of public", |ui| ui.tag("dialog-rows-of").is_some_and(|t| t["value"] == wide_rows_of()));
-        // Page Down through what is replaced: every part must have been in view.
-        replace_comes_on(&mut ui);
-        let mut trail: Vec<(String, egui::Rect)> = Vec::new();
-        while trail.last().is_none_or(|(id, _)| id != "dialog-ok") && trail.len() < 20 {
-            let id = press(&mut ui, "Tab");
-            let r = rect(&mut ui, &id);
-            trail.push((id, r));
-        }
-        assert_eq!(trail.last().map(|(id, _)| id.as_str()), Some("dialog-ok"), "{at}: REPLACE reached by Tab: {trail:?}");
-        let hidden: Vec<&(String, egui::Rect)> = trail.iter().filter(|(_, r)| r.top() < 0.0 || r.bottom() > size.y || r.height() < 1.0).collect();
-        assert!(hidden.is_empty(), "{at}: out of view when focused: {hidden:?}");
-        replace_on_only_for(&mut ui, size, &wide_rows_of(), &at);
-        assert_eq!(focused_id(&mut ui), "dialog-ok", "{at}: the keyboard still on REPLACE");
-        ui.key("Enter");
-        ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
-        drop(ui);
-        let rows = sql_on(db, server, &name, "SELECT string_agg(id::text, ',' ORDER BY id) FROM public.orders");
-        assert_eq!(rows.trim(), "10,11", "{at}: the file's rows");
-    }
-}
-
-/// Unarmed on pg14: an open table tab of a table whose rows a replace deleted and filled again
-/// shows the file's rows once the replace has ended, without a refresh by hand.
-#[test]
-#[ignore = "waits for the engine: an open table tab of a replaced table is not reloaded yet"]
-fn an_open_tab_of_a_replaced_table_shows_the_files_rows() {
-    let db = dbee_testkit::require_testdb!();
-    let server = pg14_server(db);
-    let (name, _drop) = rows_database(db, server);
-    let mut ui = connected_to_target(db, &dbee_testkit::target(server), Some(&name), egui::vec2(1400.0, 900.0));
-    ui.open("sc", "notes");
-    ui.until("the page", |ui| ui.table()["loading"].is_null() && ui.table()["rows"] == 1);
-    assert_eq!(cells(&mut ui, 1, 2), [["1", "old"]]);
-    let path = ui.home.home.join("rows.sql");
-    std::fs::write(&path, ROWS_FILE).unwrap();
-    import_file(&mut ui, &path);
-    ui.click("dialog-into-replace");
-    ui.until("SCHEMA", |ui| ui.tag("dialog-schema").is_some());
-    choose_schema(&mut ui, "sc");
-    replace_comes_on(&mut ui);
-    ui.click("dialog-ok");
-    ui.until("the replace's notice", |ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| s.starts_with("Replaced"))));
-    ui.until("the tab's new page", |ui| ui.table()["loading"].is_null() && cells(ui, 1, 2) == [["20", "new"]]);
-}
-
-/// A file in the `sqlite3` shell's `.dump` form that makes `customers` again with 300 rows (its
-/// ids and names as `small_sqlite` has them) and makes `notes`, new.
-fn sqlite_shell_dump(path: &std::path::Path) {
-    let mut text = String::from(
-        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT);\n",
-    );
-    for i in 1..=300 {
-        text.push_str(&format!("INSERT INTO customers VALUES({i},'Customer {i}','again{i}@example.com');\n"));
-    }
-    text.push_str("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\nINSERT INTO notes VALUES(1,'from the file');\nCOMMIT;\n");
-    std::fs::write(path, text).unwrap();
-}
-
-/// Every value the dialog shows, as one text, to look for words that do not belong.
-fn dialog_words(ui: &mut Ui) -> String {
-    let all = ui.inspect()["automation"].as_array().cloned().unwrap_or_default();
-    all.iter()
-        .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("dialog")))
-        .filter_map(|t| t["value"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Unarmed, SQLite: a file in the `sqlite3` shell's form replacing the open database of the
-/// test's own. REPLACE chosen lists what the engine said it drops and makes again and what it
-/// makes new, with no word of owners, grants or schemas; REPLACE replaces with the token of that
-/// answer, and the database then holds the file's rows and its new table, its other tables kept.
-#[test]
-fn a_sqlite_replace_lists_what_it_makes_again_and_new_and_replaces() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = ui.home.home.join("shell.sql");
-    sqlite_shell_dump(&dump);
-    import_file(&mut ui, &dump);
-    assert_eq!(ui.value("dialog-file-facts"), json!("Plain SQL for SQLite."));
-    ui.click("dialog-into-replace");
-    // REPLACE waits for the lists: in no frame is it on without them.
-    ui.until("REPLACE on", |ui| {
-        let on = enabled(ui, "dialog-ok");
-        let lists = ui.tag("dialog-replace-again").is_some() && ui.tag("dialog-replace-new").is_some();
-        assert!(!on || lists, "REPLACE on without the lists");
-        if !on {
-            ui.key("PageDown");
-        }
-        on
-    });
-    let again = ui.value("dialog-replace-again");
-    assert!(again.as_str().is_some_and(|s| s.contains("main.customers") && !s.contains("notes")), "{again}");
-    let new = ui.value("dialog-replace-new");
-    assert!(new.as_str().is_some_and(|s| s.contains("main.notes")), "{new}");
-    assert!(ui.tag("dialog-replace-refused").is_none() && ui.tag("dialog-keep-owners").is_none());
-    let words = dialog_words(&mut ui).to_lowercase();
-    for postgres in ["owner", "grant", "schema", "function"] {
-        assert!(!words.contains(postgres), "no `{postgres}` on SQLite: {words}");
-    }
-    ui.click("dialog-ok");
-    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
-    ui.until("the replace's notice", ended);
-    let said = ui.value("notice");
-    let counted =
-        |s: &str| s.starts_with("Replaced ") && s.contains(" from shell.sql: ") && s.contains("dropped and made again") && s.contains("made new");
-    assert!(said.as_str().is_some_and(counted), "what was made again and made new: {said}");
-    let c = rusqlite::Connection::open(&file).unwrap();
-    let read = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
-    assert_eq!(
-        read("select (select count(*) from customers) || ' ' || email from customers where id = 7"),
-        "300 again7@example.com",
-        "the file's rows"
-    );
-    assert_eq!(read("select body from notes"), "from the file", "the new table");
-    assert_eq!(read("select cast(count(*) as text) from orders"), "600", "a table the file does not make, kept");
-}
-
-/// Unarmed, SQLite: dbee's own export of a file with a trigger and an index, given back to
-/// REPLACE on the open file: nothing is refused and the answer has a token, so REPLACE comes on
-/// once its confirmation has been seen; while it is off, a line on the screen says why.
-#[test]
-fn a_sqlite_replace_from_dbees_own_export_with_a_trigger_comes_on() {
-    let _db = dbee_testkit::require_testdb!();
-    let size = egui::vec2(1400.0, 900.0);
-    let mut ui = Ui::fresh(size);
-    let dir = ui.home.home.join("files");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("small.sqlite");
-    let c = rusqlite::Connection::open(&file).unwrap();
-    c.execute_batch(
-        "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO a VALUES (1, 'old'); CREATE TABLE b (x INTEGER); INSERT INTO b VALUES (7); \
-         CREATE INDEX a_v ON a (v); CREATE TRIGGER a_t AFTER INSERT ON a BEGIN SELECT 1; END; PRAGMA user_version = 3;",
-    )
-    .unwrap();
-    drop(c);
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = dir.join("d.sql");
-    let r = ui.call("engine.execute", json!({ "command": "database.export", "params": { "path": dump } }));
-    assert_eq!(r["ok"], true, "{r}");
-    // Rows change after the export, as they do in use.
-    let c = rusqlite::Connection::open(&file).unwrap();
-    c.execute_batch("INSERT INTO a VALUES (5, 'after export'); DELETE FROM b; INSERT INTO b VALUES (8);").unwrap();
-    drop(c);
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    let mut on = false;
-    for _ in 0..200 {
-        if enabled(&mut ui, "dialog-ok") {
-            on = true;
-            break;
-        }
-        ui.frame();
-    }
-    let i = ui.inspect();
-    let shown: Vec<String> = i["automation"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("dialog-")))
-        .map(|t| format!("{} {} {}", t["id"], t["rect"], t["value"]))
-        .collect();
-    assert!(on, "REPLACE on for an answer with nothing refused and a token: {shown:#?}");
-}
-
-/// Unarmed, SQLite: the database changes after REPLACE showed what it does (a table added by
-/// another program). REPLACE sends the token of the answer on the screen, so the engine refuses;
-/// the dialog comes back saying so, nothing changed, and REPLACE is on again only for the new
-/// answer.
-#[test]
-fn a_sqlite_replace_of_a_database_changed_since_it_was_shown_comes_back_to_the_dialog() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = ui.home.home.join("shell.sql");
-    sqlite_shell_dump(&dump);
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    replace_comes_on(&mut ui);
-    let c = rusqlite::Connection::open(&file).unwrap();
-    c.execute_batch("CREATE TABLE late (x INTEGER); INSERT INTO late VALUES (1);").unwrap();
-    ui.click("dialog-ok");
-    ui.until("the refusal in the dialog", |ui| ui.tag("dialog-refusal").is_some());
-    let said = format!("{} {}", ui.value("dialog-refusal"), ui.tag("dialog-refusal-what-to-do").map(|t| t["value"].clone()).unwrap_or_default());
-    assert!(said.contains("changed since"), "{said}");
-    let read = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
-    assert_eq!(
-        read("select (select count(*) from customers) || ' ' || email from customers where id = 7"),
-        "300 zoë@example.com",
-        "nothing replaced"
-    );
-    assert_eq!(read("select cast(count(*) as text) from sqlite_master where name = 'notes'"), "0", "nothing made");
-    replace_comes_on(&mut ui);
-    // On for the new answer: its token is the database's now, so the press replaces.
-    ui.click("dialog-ok");
-    let ended = |ui: &mut Ui| ui.tag("notice").is_some_and(|n| n["value"].as_str().is_some_and(|s| !s.starts_with("Importing")));
-    ui.until("the replace's notice", ended);
-    assert!(ui.tag("dialog-refusal").is_none(), "not refused again");
-    assert_eq!(read("select email from customers where id = 7"), "again7@example.com", "the file's rows");
-}
-
-/// Unarmed, SQLite: a trigger of the database on a table the file makes again, which the file
-/// does not make: the engine refuses it in advance; the dialog names it in its danger line and
-/// REPLACE stays off.
-#[test]
-fn a_sqlite_replace_the_engine_refuses_names_why_and_stays_off() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    let c = rusqlite::Connection::open(&file).unwrap();
-    c.execute_batch("CREATE TABLE log (at TEXT); CREATE TRIGGER customers_log AFTER INSERT ON customers BEGIN INSERT INTO log VALUES ('x'); END;")
-        .unwrap();
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = ui.home.home.join("shell.sql");
-    sqlite_shell_dump(&dump);
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    ui.until("the refusal", |ui| ui.tag("dialog-replace-refused").is_some());
-    let refused = ui.value("dialog-replace-refused");
-    assert!(refused.as_str().is_some_and(|s| s.contains("customers_log")), "{refused}");
-    stays_off(&mut ui, "REPLACE off while the engine refuses it");
-}
-
-/// Unarmed, SQLite: a refusal in the confirmation is read again when asked, and a line under it
-/// says how. With the trigger dropped meanwhile, Enter in FILE reads the file again and the
-/// refusal goes. With the trigger made again, the dialog opened afresh refuses again; with the
-/// trigger dropped again, INTO chosen again reads the file again and the refusal goes.
-#[test]
-fn a_refusal_in_the_confirmation_is_read_again_on_enter_in_file_and_on_into() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    let c = rusqlite::Connection::open(&file).unwrap();
-    let trigger = "CREATE TRIGGER customers_log AFTER INSERT ON customers BEGIN INSERT INTO log VALUES ('x'); END;";
-    c.execute_batch(&format!("CREATE TABLE log (at TEXT); {trigger}")).unwrap();
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = ui.home.home.join("shell.sql");
-    sqlite_shell_dump(&dump);
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    ui.until("the refusal", |ui| ui.tag("dialog-replace-refused").is_some());
-    assert!(ui.tag("dialog-replace-reread").is_some(), "a line says how to read the file again");
-    c.execute_batch("DROP TRIGGER customers_log;").unwrap();
-    ui.focus("dialog-file");
-    ui.key("Enter");
-    ui.until("the refusal gone after Enter in FILE", |ui| ui.tag("dialog-replace-again").is_some() && ui.tag("dialog-replace-refused").is_none());
-    c.execute_batch(trigger).unwrap();
-    ui.key("Escape");
-    ui.until("the dialog closed", |ui| dialog(ui).is_null());
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    ui.until("the refusal in the dialog opened afresh", |ui| ui.tag("dialog-replace-refused").is_some());
-    c.execute_batch("DROP TRIGGER customers_log;").unwrap();
-    ui.click("dialog-into-new");
-    ui.frame();
-    ui.click("dialog-into-replace");
-    ui.until("the refusal gone after INTO chosen again", |ui| ui.tag("dialog-replace-again").is_some() && ui.tag("dialog-replace-refused").is_none());
-}
-
-/// REPLACE stays off while the body is paged through to its end and back, and for 2 s more on
-/// egui's clock: every part of the confirmation has then been in view.
-fn stays_off(ui: &mut Ui, at: &str) {
-    for key in ["PageDown"; 12].into_iter().chain(["PageUp"; 12]) {
-        ui.key(key);
-        ui.frame();
-        assert!(!enabled(ui, "dialog-ok"), "{at} ({key})");
-    }
-    ui.frames_while(|_| true, 2.0, |ui, _| assert!(!enabled(ui, "dialog-ok"), "{at}"));
-}
-
-/// Unarmed, MySQL and MariaDB: REPLACE is not offered yet. Chosen, it says so in one plain
-/// sentence and stays off; nothing is said of what it would drop.
-#[test]
-fn replace_is_off_on_mysql_and_mariadb_with_one_sentence() {
-    let db = dbee_testkit::require_testdb!();
-    for (name, product) in [("mysql80", "MySQL"), ("mariadbnew", "MariaDB")] {
-        let server = db.server(name).unwrap();
-        let t = dbee_testkit::target(server);
-        let mut ui = connected_to_target(db, &t, None, egui::vec2(1400.0, 900.0));
-        let path = ui.home.home.join("parts.sql");
-        std::fs::write(
-            &path,
-            "-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)\n--\n-- Host: 127.0.0.1    Database: shop\n\
-             -- ------------------------------------------------------\n-- Server version\t8.0.46\n\n\
-             CREATE TABLE `parts` (`id` int NOT NULL, PRIMARY KEY (`id`));\nINSERT INTO `parts` VALUES (1);\n\
-             -- Dump completed on 2026-12-06 06:00:00\n",
-        )
-        .unwrap();
-        import_file(&mut ui, &path);
-        ui.click("dialog-into-replace");
-        ui.until("the sentence", |ui| ui.tag("dialog-replace-unavailable").is_some());
-        stays_off(&mut ui, &format!("{name}: REPLACE off"));
-        assert_eq!(
-            ui.value("dialog-replace-unavailable"),
-            json!(format!("Replacing a database is not available on {product} yet. Import into a new database instead.")),
-            "{name}"
-        );
-        assert!(ui.tag("dialog-replace-sentence").is_none() && ui.tag("dialog-replace-kept").is_none(), "{name}: nothing said of what it drops");
-    }
-}
-
-/// Unarmed, SQLite: a file of rows only (no table it makes) under REPLACE. The engine says nothing
-/// of what such a replace would change, so REPLACE stays off and the dialog says why; the window's
-/// own sentence is not a confirmation.
-#[test]
-fn a_replace_the_engine_could_not_read_stays_off_and_says_why() {
-    let _db = dbee_testkit::require_testdb!();
-    let mut ui = Ui::fresh(egui::vec2(1400.0, 900.0));
-    let file = small_sqlite(&ui.home.home.join("files"));
-    ui.execute("connection.openFile", json!({ "path": file }));
-    ui.until("the workspace", |ui| ui.inspect()["screen"] == "workspace");
-    let dump = ui.home.home.join("rows.sql");
-    std::fs::write(&dump, "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nINSERT INTO customers VALUES(1001,'More','more@example.com');\nCOMMIT;\n")
-        .unwrap();
-    import_file(&mut ui, &dump);
-    ui.click("dialog-into-replace");
-    for _ in 0..30 {
-        ui.frame();
-        assert!(!enabled(&mut ui, "dialog-ok"), "REPLACE off without the engine's list");
-    }
-    let why = ui.value("dialog-replace-unread");
-    assert!(why.as_str().is_some_and(|w| w.starts_with("dbee could not read what this file would replace")), "{why}");
-    assert!(ui.tag("dialog-replace-sentence").is_none(), "no sentence of the window's own");
-}
-
-/// Frames until REPLACE is on, paging the dialog's body down while it is off: in a small window
-/// every part of what is replaced must have been in view first.
-fn replace_comes_on(ui: &mut Ui) {
-    ui.until("REPLACE on", |ui| {
-        let on = enabled(ui, "dialog-ok");
-        if !on {
-            ui.key("PageDown");
-        }
-        on
-    });
 }
