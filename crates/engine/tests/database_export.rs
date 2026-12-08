@@ -1077,3 +1077,71 @@ fn a_part_error_reads_the_same_from_every_export() {
     assert_eq!(std::fs::read_to_string(&there).unwrap(), "keep me\n");
     assert!(folder.is_dir());
 }
+
+/// A stub `mariadb-dump` 13.0.2 in a folder of its own: `--version` answers its version line,
+/// `--help` prints `help`, and asked for anything else it writes a dump with the tool's last line.
+/// Every run's arguments go into `ran.log` there.
+fn stub_mariadb_dump(help: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dbee_testkit::repo_root().join("target").join("engine-stubs").join(dbee_testkit::unique("sslfp"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = format!(
+        "#!/bin/sh\necho \"$0 $*\" >> '{}'\n\
+         if [ \"$1\" = --version ]; then echo 'mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)'; exit 0; fi\n\
+         for a in \"$@\"; do case \"$a\" in --help) printf '%s\\n' '{help}'; exit 0;; esac; done\n\
+         printf '%s\\n' '-- MariaDB dump 10.19  Distrib 13.0.2-MariaDB' 'CREATE TABLE t (a INT);' '-- Dump completed on 2026-12-08 10:00:00'\n",
+        dir.join("ran.log").display()
+    );
+    let part = dir.join("mariadb-dump.part");
+    std::fs::write(&part, body).unwrap();
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&part, dir.join("mariadb-dump")).unwrap();
+    dir
+}
+
+/// MariaDB's dump tool is told the certificate dbee accepted (`--ssl-fp`) where the connection
+/// checks one (verify-ca with the CA file), and is asked first, once, by its own help whether it
+/// takes it: a tool whose help lacks it is refused before it runs (`toolTooOldForTls`, naming it
+/// and no version); one whose help lists it runs with the fingerprint.
+#[test]
+fn a_mariadb_dump_is_asked_for_ssl_fp_by_its_help() {
+    let db = require_testdb!();
+    let _one = serial();
+    let server = db.server("mariadbnew").unwrap();
+    for takes in [false, true] {
+        let help = if takes {
+            "  --ssl-fp=name       Server certificate fingerprint (implies --ssl)."
+        } else {
+            "  --ssl-verify-server-cert\n                      Verify server certificate."
+        };
+        let tools = stub_mariadb_dump(help);
+        let home = temp_home(None, None);
+        let (dir, keys) = (home.home.clone(), db.ca_file.parent().unwrap().to_path_buf());
+        let mut s = common::session_in_adjusted(home, |o| {
+            o.allowed_targets = Some(vec![("127.0.0.1".into(), server.port)]);
+            o.allowed_dirs = Some(vec![dir, keys]);
+        });
+        s.set_tool_dirs(vec![tools.clone()]);
+        let id = save(&mut s, config(server, SslMode::VerifyCa, Some(db.ca_file.as_path())), Some(pw()));
+        open(&mut s, json!({ "id": id }));
+        let path = s.home.home.join("d.sql");
+        let r = s.run_blocking("database.export", json!({ "path": path }), T);
+        let log = std::fs::read_to_string(tools.join("ran.log")).unwrap_or_default();
+        let helps = log.lines().filter(|l| l.ends_with(" --no-defaults --help")).count();
+        let runs: Vec<&str> = log.lines().filter(|l| l.contains("--defaults-file=")).collect();
+        assert_eq!(helps, 1, "takes {takes}: asked once: {log}");
+        match r {
+            Err(e) if !takes => {
+                assert_eq!((e.code(), e.data()["why"]["code"].as_str()), ("toolRefused", Some("toolTooOldForTls")), "{e} {}", e.data());
+                assert_eq!(e.to_string(), "This mariadb-dump cannot be told which certificate to accept: it has no --ssl-fp.");
+                assert!(runs.is_empty() && !path.exists(), "{log}");
+            }
+            Ok(done) if takes => {
+                assert_eq!(done["tool"]["tool"], "mariadb-dump", "{done}");
+                assert!(runs.len() == 1 && runs[0].contains(" --ssl-fp="), "{log}");
+                assert!(path.exists());
+            }
+            other => panic!("takes {takes}: {other:?}"),
+        }
+    }
+}
