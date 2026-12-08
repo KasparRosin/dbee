@@ -670,11 +670,11 @@ fn fake_dialogs_facts_and_results() {
     let file = s.home.home.join("shop.sql");
     let done = s.run_blocking("database.import", json!({ "path": file }), T).unwrap();
     assert_eq!(keys(&done), ["file", "job", "ms", "tool", "warnings"]);
-    arm(&mut s, json!({ "ms": 50, "warnings": ["contentlessFullText"] }));
+    arm(&mut s, json!({ "ms": 50, "warnings": ["eventsLeftOut"] }));
     let path = s.home.home.join("whole.sql");
     let done = s.run_blocking("database.export", json!({ "path": path }), T).unwrap();
     assert_eq!(keys(&done["warnings"][0]), ["code", "message", "object"]);
-    assert_eq!(done["warnings"][0]["code"], "contentlessFullText");
+    assert_eq!(done["warnings"][0]["code"], "eventsLeftOut");
 }
 
 // ---- dump files run by dbee's driver: warnings and step words ----------------------------------
@@ -715,7 +715,7 @@ fn fake_transfer_walks_every_step() {
 #[cfg(feature = "fakes")]
 #[test]
 fn fake_results_carry_each_warning() {
-    let all = ["sequenceNotAdvanced", "contentlessFullText", "routineGrantsNotKept"];
+    let all = ["sequenceNotAdvanced", "foreignKeyDamagedInFile", "columnRenamed"];
     let mut s = sqlite(json!({ "ms": 50, "warnings": all }));
     let (schema, table) = a_table(&s);
     let file = s.home.home.join("shop.sql");

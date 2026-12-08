@@ -240,7 +240,7 @@ const FAKE_HINTS: &[(&str, &[(&str, Hint)])] = &[(
         ("ms", Hint::Custom(|r, _| json!(r.below(200)))),
         ("rows", Hint::Count),
         ("step", Hint::Custom(fake_steps)),
-        ("warnings", Hint::Custom(|r, _| json!([r.pick(&["sequenceNotAdvanced", "settingDropped", "nope"])]))),
+        ("warnings", Hint::Custom(|r, _| json!([r.pick(&["sequenceNotAdvanced", "columnRenamed", "nope"])]))),
         ("fail", Hint::Custom(fake_fail)),
         ("tools", Hint::OneOf(&["found", "missing", "sandboxed", "refused", "picked", "x"])),
         ("facts", Hint::OneOf(&["plain", "archive", "mismatch", "x"])),
