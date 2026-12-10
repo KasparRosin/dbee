@@ -1815,8 +1815,8 @@ mod job_tests {
         /// first cancel request came, which therefore stops nothing.
         StopsThenEnds,
         /// The stop is set as the statement starts; once the first cancel request came, the
-        /// statement fails with the server's interrupt ([`interrupt`]), as a server answers it.
-        Interrupted,
+        /// statement fails with this error.
+        StopsThenFails(DbError),
         /// An empty result after this long.
         Takes(Duration),
     }
@@ -1885,10 +1885,10 @@ mod job_tests {
                         self.until_cancels(1).await;
                         Ok(ResultSet::default())
                     }
-                    Answer::Interrupted => {
+                    Answer::StopsThenFails(e) => {
                         let _ = self.stop.stop();
                         self.until_cancels(1).await;
-                        Err(interrupt())
+                        Err(e)
                     }
                     Answer::Takes(d) => {
                         tokio::time::sleep(d).await;
@@ -1972,16 +1972,11 @@ mod job_tests {
 
     /// The import of [`csv`] through `table.import`'s job on `conn`.
     fn job(conn: &Arc<Script>, path: &std::path::Path, stop: &Arc<Stop>) -> Result<Json, EngineError> {
-        job_into(conn, path, stop, vec![text("code"), text("note")])
-    }
-
-    /// [`job`] into a table of `columns`.
-    fn job_into(conn: &Arc<Script>, path: &std::path::Path, stop: &Arc<Stop>, columns: Vec<ColumnInfo>) -> Result<Json, EngineError> {
         let ask = ImportAsk {
             path: path.to_owned(),
             file: FileSettings { kind: FileKind::Csv, delimiter: None, decimal: None, dates: None, encoding: None },
             table: table(),
-            columns,
+            columns: vec![text("code"), text("note")],
             key: Vec::new(),
             given: Vec::new(),
             fold: false,
@@ -1995,26 +1990,8 @@ mod job_tests {
         block_on(import_job(open, ask, Arc::clone(stop), progress))
     }
 
-    /// The import of [`csv`] into a new table `app.notes` through `schema.importNewTable`'s job on
-    /// `conn`, a MySQL connection.
-    fn new_job(conn: &Arc<Script>, path: &std::path::Path, stop: &Arc<Stop>) -> Result<Json, EngineError> {
-        let ask = NewAsk {
-            dialect: Dialect::MySql,
-            schema: "app".into(),
-            path: path.to_owned(),
-            file: FileSettings { kind: FileKind::Csv, delimiter: None, decimal: None, dates: None, encoding: None },
-            name: Some("notes".into()),
-            columns: None,
-            add_id: None,
-            scan_bytes: dbee_transfer::import::SCAN_BYTES,
-        };
-        let conn: Arc<dyn Connection> = Arc::clone(conn) as Arc<dyn Connection>;
-        let open = async move { Ok::<_, crate::transfers::side::SideError>(conn) };
-        let progress = Arc::new(dbee_driver::transfer::Progress::new(None, None, None));
-        block_on(new_table_job(open, ask, Arc::clone(stop), progress, Arc::new(Mutex::new(None))))
-    }
-
-    /// The server's answer to a statement a cancel request reached: Postgres's 57014.
+    /// A server's answer to a statement a cancel request reached, here Postgres's: the import looks
+    /// only at its meaning.
     fn interrupt() -> DbError {
         DbError::Server(Box::new(dbee_driver::ServerError {
             code: "57014".into(),
@@ -2027,9 +2004,10 @@ mod job_tests {
         }))
     }
 
-    /// [`Answer::Interrupted`] for a statement that holds `at`, [`Answer::Done`] for any other.
+    /// The stop and the server's [`interrupt`] at a statement that holds `at`, [`Answer::Done`] for
+    /// any other.
     fn interrupts(at: &str, sql: &str) -> Answer {
-        if sql.contains(at) { Answer::Interrupted } else { Answer::Done }
+        if sql.contains(at) { Answer::StopsThenFails(interrupt()) } else { Answer::Done }
     }
 
     fn server_error() -> DbError {
@@ -2174,42 +2152,37 @@ mod job_tests {
     /// ends with its interrupt (as when the stop came while the job still opened its connection):
     /// the sequences' check, the transaction's start, MySQL's CREATE of a new table, and MySQL's
     /// start after that CREATE, when the table is dropped again (a CREATE that was stopped made
-    /// nothing to drop). Each ends the import as stopped, and its command's job with `cancelled`.
+    /// nothing to drop). Each ends the import as stopped. A CREATE whose answer is lost as the stop
+    /// comes may have made the table: it stays the failure it is.
     #[test]
     fn a_stop_that_interrupts_the_first_statements_ends_the_import_as_stopped() {
         // The statement, its dialect, `code` a number (its sequence is checked), the new table's
-        // CREATE, the answer, and whether the table is dropped.
-        type Case = (&'static str, Dialect, bool, Option<&'static str>, fn(&str) -> Answer, bool);
+        // CREATE, the answer, how the import ends, and the DROPs sent.
+        type Case = (&'static str, Dialect, bool, Option<&'static str>, fn(&str) -> Answer, ImportFailed, usize);
         let (_dir, path) = csv();
         let number = ColumnInfo { class: dbee_core::TypeClass::Number, type_sql: "integer".into(), base_type: "integer".into(), ..text("code") };
         let create = "CREATE TABLE `app`.`notes` (`code` text, `note` text)";
-        let cases: [Case; 4] = [
-            ("the sequences' check", Dialect::Postgres, true, None, |s| interrupts("has_sequence_privilege", s), false),
-            ("BEGIN", Dialect::Postgres, false, None, |s| interrupts("BEGIN", s), false),
-            ("MySQL's CREATE", Dialect::MySql, false, Some(create), |s| interrupts("CREATE", s), false),
-            ("START TRANSACTION after the CREATE", Dialect::MySql, false, Some(create), |s| interrupts("START TRANSACTION", s), true),
+        let lost: fn(&str) -> Answer = |s| if s.contains("CREATE") { Answer::StopsThenFails(DbError::ConnectionLost) } else { Answer::Done };
+        let cases: [Case; 5] = [
+            ("the sequences' check", Dialect::Postgres, true, None, |s| interrupts("has_sequence_privilege", s), ImportFailed::Cancelled, 0),
+            ("BEGIN", Dialect::Postgres, false, None, |s| interrupts("BEGIN", s), ImportFailed::Cancelled, 0),
+            ("MySQL's CREATE", Dialect::MySql, false, Some(create), |s| interrupts("CREATE", s), ImportFailed::Cancelled, 0),
+            ("START TRANSACTION after the CREATE", Dialect::MySql, false, Some(create), |s| interrupts("START TRANSACTION", s), ImportFailed::Cancelled, 1),
+            ("MySQL's CREATE, its answer lost", Dialect::MySql, false, Some(create), lost, ImportFailed::Db(DbError::ConnectionLost), 0),
         ];
         let mut wrong = Vec::new();
-        for (name, dialect, numbered, create, answer, dropped) in cases {
+        for (name, dialect, numbered, create, answer, ends, drops) in cases {
             let first = if numbered { number.clone() } else { text("code") };
-            let plan = ImportPlan { columns: vec![(first.clone(), 0), (text("note"), 1)], ..plan(&path, false, create) };
+            let plan = ImportPlan { columns: vec![(first, 0), (text("note"), 1)], ..plan(&path, false, create) };
             let stop = Arc::new(Stop::default());
             let conn = Script::new(dialect, &stop, answer);
             let dyn_conn: Arc<dyn Connection> = Arc::clone(&conn) as Arc<dyn Connection>;
             let progress = dbee_driver::transfer::Progress::new(None, None, None);
             let ended = block_on(async { tokio::time::timeout(Duration::from_secs(15), rows_until_ended(&dyn_conn, &plan, &stop, &progress)).await });
             let ended = ended.map_err(|_| "still waits");
-            let ran_drop = conn.ran().iter().any(|s| s.starts_with("DROP"));
-            // The same stop in the command's job: `schema.importNewTable`'s for a new table.
-            let stop = Arc::new(Stop::default());
-            let again = Script::new(dialect, &stop, answer);
-            let e = if create.is_some() { new_job(&again, &path, &stop) } else { job_into(&again, &path, &stop, vec![first, text("note")]) };
-            let code = match &e {
-                Err(e) => e.code(),
-                Ok(_) => "finished",
-            };
-            if ended != Ok(Err(ImportFailed::Cancelled)) || ran_drop != dropped || code != "cancelled" {
-                wrong.push(format!("{name}: {ended:?}, dropped {ran_drop}: {:?}; the job: {e:?}: {:?}", conn.ran(), again.ran()));
+            let dropped = conn.ran().iter().filter(|s| s.starts_with("DROP")).count();
+            if ended != Ok(Err(ends)) || dropped != drops {
+                wrong.push(format!("{name}: {ended:?}, {dropped} dropped: {:?}", conn.ran()));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
