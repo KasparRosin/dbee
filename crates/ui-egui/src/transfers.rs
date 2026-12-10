@@ -910,6 +910,18 @@ mod tests {
         assert!(matches!(ended("schema.exportTables", &json!({}), &Err(none), "", None), Some(None)), "a cancel that wrote nothing says nothing");
     }
 
+    /// An export of several tables whose job panicked may have written files before it, which the
+    /// error does not list: its notice does not say that no file was written; one table's does.
+    #[test]
+    fn a_panicked_export_of_several_tables_does_not_say_no_file_was_written() {
+        let said = |command: &str| {
+            let e = EngineError::Internal { id: command.into(), msg: "index out of bounds".into() };
+            ended(command, &json!({}), &Err(e), "", None).flatten().map(|n| n.text.to_string()).unwrap_or_else(|| panic!("a notice"))
+        };
+        assert_eq!(said("schema.exportTables"), "The export stopped on an error inside dbee.");
+        assert_eq!(said("table.export"), "The export stopped on an error inside dbee. No file was written.");
+    }
+
     /// A cut result's re-run that failed offers the rows the tab shows: the write the read-only
     /// run refused in the window's words, a server's error in its own; EXPORT ROWS SHOWN runs the
     /// same export with `rows: "shown"`, and the notice stays. An export of the rows shown, or a
