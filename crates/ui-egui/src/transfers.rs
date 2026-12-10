@@ -15,7 +15,8 @@
 //! An export's job that ends says how in a notice ([`ended`]): `Exported 48,210 rows
 //! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
 //! No file was written.`, until closed, or with the files of several tables written before it,
-//! the engine's words that name them; a cancel nothing. A database import's says what it
+//! the engine's words that name them; a cancel nothing, unless it came after such files: then
+//! the engine's sentence that names them, with OPEN FOLDER. A database import's says what it
 //! imported, or why it failed and what was not changed.
 
 use dbee_engine::cmd::query::NO_RESULT;
@@ -240,7 +241,7 @@ const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables"
 
 /// The notice for the end of `command`'s job, run with `params`, with `result`, when the command
 /// is an export (`database` names the database a database export wrote): `Some(None)` says
-/// nothing (a cancel), `None` is not an export's.
+/// nothing (a cancel that wrote no file), `None` is not an export's.
 pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str, last: Option<&Json>) -> Option<Option<Notice>> {
     if command == "database.import" {
         return Some(import_ended(params, result, database));
@@ -284,7 +285,15 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let text = Words::from(format!("Exported {count} to ")).name(name).plain(".");
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
-        Err(e) if e.code() == "cancelled" => None,
+        // A cancel says nothing, unless several tables' files were written before it: then the
+        // engine's sentence, which names them, with OPEN FOLDER on their folder.
+        Err(e) if e.code() == "cancelled" => e.data()["written"].get(0).map(|first| {
+            let notice = Notice::new(Kind::Success, e.to_string());
+            match first["path"].as_str().and_then(|p| std::path::Path::new(p).parent()).and_then(std::path::Path::to_str) {
+                Some(folder) => notice.action("Open folder", "ui.showInFolder", json!({ "path": folder })),
+                None => notice,
+            }
+        }),
         // A cut result's re-run that failed (the engine marks it `rerun`), or a server error of
         // an export of all rows: the rows the tab shows are still there, and EXPORT ROWS SHOWN
         // writes them to the same file.
