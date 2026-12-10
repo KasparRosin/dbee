@@ -52,6 +52,11 @@ pub(crate) const RULES: Rules = Rules {
         lookahead: 4,
     },
     keywords: KEYWORDS,
+    // Names ignore ASCII case; no length limit.
+    names_fold_case: true,
+    name_limit: None,
+    begin_write: "BEGIN IMMEDIATE",
+    transactional_ddl: true,
     refuse,
 };
 

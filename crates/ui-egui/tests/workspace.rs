@@ -7,10 +7,8 @@
 //! `MemoryStore`, and reads SSH files from `<temp home>/.ssh` with no agent. The tests connect
 //! only to the Docker test servers (`require_testdb!`).
 //!
-//! Killing backends: dbee connects with `application_name = 'dbee'`, so terminating its backends
-//! hits every dbee connection on the server, also those of the other tests in this binary. So each
-//! window holds the shared harness's lock (`common`): shared, or exclusive for the test that kills
-//! backends.
+//! Killing backends: a test ends only its own window's sessions (`common::end_own_sessions`), and
+//! holds the shared harness's lock (`common`) exclusive meanwhile; the others hold it shared.
 
 mod common;
 
@@ -1942,10 +1940,9 @@ fn no_phrase_says_what_a_bar_says() {
 #[test]
 fn lost_connection_offers_reconnect() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = connected_to(db, pg14(db), true);
-    let server = db.server("pg14").unwrap();
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(server, sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     // The next database action finds the connection gone.
     ui.click("tree-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
@@ -1988,6 +1985,7 @@ fn every_fact(db: &TestDb, size: egui::Vec2, exclusive: bool) -> Ui {
 fn the_status_bar_keeps_every_fact() {
     let db = dbee_testkit::require_testdb!();
     let t = dbee_ui_egui::theme::LIGHT;
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = every_fact(db, APP_SIZE, true);
     assert_eq!(ui.value("status-connection"), "Shop live", "the name alone: read-only is a fact of its own");
     assert_eq!(ui.value("status-read-only"), "Read-only");
@@ -2026,8 +2024,7 @@ fn the_status_bar_keeps_every_fact() {
     ui.frame();
     assert!(ui.tag("status-job").is_none() && ui.tag("status-cancel").is_none(), "the job ended");
     // Lost: DISCONNECTED with RECONNECT.
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     ui.click("tree-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
     ui.frame();
@@ -2823,10 +2820,21 @@ fn menu_items_keep_their_ids_and_values() {
             assert!(!listed.is_empty(), "{top} lists commands");
             for c in listed {
                 let mut value = json!({ "label": c["label"], "shortcut": c["shortcut"] });
-                if let Some(why) = c["disabledReason"].as_str() {
+                let id = c["id"].as_str().unwrap();
+                // The export and import entries say why in plain sentences, and the window greys the two that act
+                // on a table tab while none is active (none is here), and Export Tables… while the tree has no
+                // schema selected (none is here).
+                let m4 = dbee_ui_egui::transfers::ENTRIES.contains(&id);
+                let why = match (id, c["disabledReason"].as_str()) {
+                    ("table.export" | "table.import", None) => Some("Open a table first.".to_owned()),
+                    ("schema.exportTables", None) => Some("Select a schema or a table in the tree first.".to_owned()),
+                    (_, Some(why)) if m4 => Some(dbee_ui_egui::transfers::words(why)),
+                    (_, why) => why.map(str::to_owned),
+                };
+                if let Some(why) = &why {
                     value["why"] = json!(why);
                 }
-                assert_item(&i, &format!("menu-{}", c["id"].as_str().unwrap()), &value, c["enabled"] == true, top);
+                assert_item(&i, &format!("menu-{id}"), &value, why.is_none(), top);
             }
             ui.key("Escape");
             ui.frame();

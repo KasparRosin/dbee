@@ -1150,6 +1150,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbee-dump"
+version = "0.3.4"
+dependencies = [
+ "dbee-config",
+ "dbee-sql",
+ "dbee-testkit",
+ "flate2",
+ "getrandom 0.4.3",
+ "proptest",
+ "rustix 1.1.5",
+ "serde",
+]
+
+[[package]]
 name = "dbee-engine"
 version = "0.3.4"
 dependencies = [
@@ -1157,9 +1171,11 @@ dependencies = [
  "dbee-core",
  "dbee-driver",
  "dbee-drivers",
+ "dbee-dump",
  "dbee-sql",
  "dbee-ssh",
  "dbee-testkit",
+ "dbee-transfer",
  "dbee-update",
  "futures-util",
  "log",
@@ -1185,6 +1201,7 @@ dependencies = [
  "log",
  "mysql_common",
  "proptest",
+ "ring",
  "rustls",
  "tokio",
  "tokio-rustls",
@@ -1256,6 +1273,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbee-transfer"
+version = "0.3.4"
+dependencies = [
+ "dbee-core",
+ "dbee-driver",
+ "dbee-sql",
+ "tokio",
+]
+
+[[package]]
 name = "dbee-ui-egui"
 version = "0.3.4"
 dependencies = [
@@ -1277,7 +1304,9 @@ dependencies = [
  "kurbo",
  "log",
  "rfd",
+ "rusqlite",
  "serde_json",
+ "tokio",
  "vello_cpu",
  "zbus",
 ]

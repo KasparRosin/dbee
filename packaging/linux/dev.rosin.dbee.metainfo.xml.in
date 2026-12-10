@@ -12,7 +12,7 @@
   </developer>
   <description>
     <p>
-      dbee is an open-source desktop database client written in Rust. This pre-alpha
+      dbee is an open-source desktop database client written in Rust. This alpha
       covers the daily workflow on PostgreSQL, MySQL, MariaDB and SQLite: connect, also
       through an SSH tunnel; browse, filter and edit tables; run queries; and copy results.
     </p>

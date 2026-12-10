@@ -275,6 +275,36 @@ async fn tls_verify_full_needs_trusted_ca() {
     }
 }
 
+/// The connection keeps the SHA-256 of the certificate the server showed: one value per server,
+/// whichever mode accepted the certificate, directly and through the tunnel; none without TLS.
+/// (That it is the certificate's own SHA-256 is shown by MariaDB's dump tool, which checks it:
+/// the engine's export tests.)
+#[tokio::test]
+async fn tls_keeps_the_certificate_s_sha256() {
+    let db = require_testdb!();
+    let home = temp_home(None, Some(&db.sshd.known_hosts_line));
+    let t = tunnel(db, &home).await;
+    let mut seen = Vec::new();
+    for s in mysql_servers(db) {
+        assert_eq!(open(&config(s, SslMode::Disable), db).await.tls_fingerprint(), None, "{}", s.name);
+        if !rustls_can_reach(s) {
+            continue;
+        }
+        let first = open(&config(s, SslMode::Prefer), db).await.tls_fingerprint();
+        assert!(first.is_some_and(|f| f != [0; 32]), "{}: {first:?}", s.name);
+        for mode in [SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+            let direct = ConnectionConfig { ca_file: Some(db.ca_file.clone()), ..config(s, mode) };
+            assert_eq!(open(&direct, db).await.tls_fingerprint(), first, "{} {mode:?}", s.name);
+            let through = ConnectionConfig { ca_file: Some(db.ca_file.clone()), ..tunnelled(s, db, mode) };
+            let conn: Arc<dyn Connection> = Arc::new(open_tunnelled(&through, db, &t).await);
+            assert_eq!(conn.tls_fingerprint(), first, "{} {mode:?} through the tunnel", s.name);
+        }
+        seen.push(first);
+    }
+    assert!(seen.len() >= 4, "{seen:?}");
+    t.close().await;
+}
+
 #[tokio::test]
 async fn through_ssh_tunnel() {
     let db = require_testdb!();
@@ -317,6 +347,7 @@ async fn read_only_refuses_writes() {
         assert!(c.info().read_only, "{}", s.name);
         assert_eq!(scalar(&c, &format!("SELECT {}", read_only_variable(s))).await.as_deref(), Some("1"), "{}", s.name);
         let name = unique("t_ro");
+        let _drop = dbee_testkit::DropAtEnd::table(s, &format!("scratch.{name}"));
         let e = c.run(&format!("CREATE TABLE scratch.{name} (a int)"), QUERY_LIMITS).await.unwrap_err();
         // Safety net: if the table was created after all, drop it.
         let rw = open(&config(s, SslMode::Prefer), db).await;
@@ -360,6 +391,27 @@ async fn browse_session_is_strict() {
         modes.sort_unstable();
         assert_eq!(modes, ["NO_BACKSLASH_ESCAPES", "STRICT_ALL_TABLES"], "{}", s.name);
     }
+}
+
+/// A transfer's connection: the browse connection's strict mode with
+/// `NO_BACKSLASH_ESCAPES`, which the literals of `Dialect::value` assume, and no autocommit, so an
+/// import is one transaction; the server's word on the current database is not asked for.
+#[tokio::test]
+async fn transfer_purpose_on_mysql_is_strict_without_autocommit() {
+    let db = require_testdb!();
+    for s in mysql_servers(db) {
+        let transfer = open_as(&config(s, SslMode::Prefer), &db.password, Purpose::Transfer).await;
+        let mode = scalar(&transfer, "SELECT @@SESSION.sql_mode").await.unwrap_or_default();
+        assert!(mode.split(',').any(|m| m == "STRICT_ALL_TABLES"), "{}: {mode}", s.name);
+        assert!(mode.split(',').any(|m| m == "NO_BACKSLASH_ESCAPES"), "{}: {mode}", s.name);
+        assert_eq!(scalar(&transfer, "SELECT 'a\\b'").await.as_deref(), Some("a\\b"), "{}", s.name);
+        assert_eq!(scalar(&transfer, "SELECT @@SESSION.autocommit").await.as_deref(), Some("0"), "{}", s.name);
+    }
+    let sent = setup_statements(Purpose::Transfer).await;
+    let at = |prefix: &str| sent.iter().position(|s| s.starts_with(prefix));
+    let (names, mode, autocommit) = (at("SET NAMES"), at("SET SESSION sql_mode"), at("SET SESSION autocommit = 0"));
+    assert!(names < mode && mode < autocommit && names.is_some(), "{sent:?}");
+    assert!(!sent.iter().any(|s| s.contains("session_track_schema")), "{sent:?}");
 }
 
 /// Waits until connection `id` sleeps in `SLEEP()`, as `watcher`, a connection to the same server,

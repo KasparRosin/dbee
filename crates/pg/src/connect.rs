@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -68,7 +68,7 @@ pub struct PgConnection {
     /// What the stream's taps saw of the server's ReadyForQuery messages ([`crate::tap`]).
     status: watch::Receiver<Seen>,
     /// The task that drives the connection, stopped once it is dropped.
-    _task: Task,
+    task: Task,
 }
 
 impl std::fmt::Debug for PgConnection {
@@ -134,6 +134,15 @@ impl PgConnection {
         self.closed.store(true, Ordering::Release);
     }
 
+    /// Ends the session now: marked closed, and the task that drives it stopped, which drops the
+    /// socket (or the tunnel's channel). The server ends the session when its socket closes and
+    /// rolls back a transaction it left open; nothing more is sent, so no answer can be read as
+    /// another request's.
+    pub fn close(&self) {
+        self.mark_closed();
+        self.task.handle.abort();
+    }
+
     /// Map an error of an operation on this connection; a lost session marks it closed.
     pub(crate) fn error(&self, e: &tokio_postgres::Error) -> DbError {
         let mapped = error::map(e, Phase::Session);
@@ -187,6 +196,9 @@ pub struct Canceller {
     /// Held while a request is on its way; no operation takes the connection's lock meanwhile
     /// ([`PgConnection::lock`]). An Apply that holds the lock already runs its next statement.
     on_its_way: Arc<Mutex<()>>,
+    /// The cancels asked for so far, counted before each is sent: a stream between two `FETCH`es
+    /// runs no statement a cancel could reach, so it reads this before each ([`crate::stream`]).
+    asked: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Canceller {
@@ -208,6 +220,7 @@ impl Canceller {
     pub async fn cancel(&self) -> Result<(), DbError> {
         // The timeout below needs a runtime; without one it would panic.
         tokio::runtime::Handle::try_current().map_err(|_| DbError::Other("cancelling needs a tokio runtime".into()))?;
+        self.asked.fetch_add(1, Ordering::AcqRel);
         let sending = async {
             let _on_its_way = self.on_its_way.lock().await;
             let host = &self.route.host;
@@ -235,6 +248,12 @@ impl Canceller {
 }
 
 impl Canceller {
+    /// The cancels asked for so far: one asked after a reading of it ends a stream at its next
+    /// `FETCH`.
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked.load(Ordering::Acquire)
+    }
+
     /// Sends the cancel request over `stream`, with TLS as the connection has it, and waits until
     /// the server has closed it. tokio-postgres would send it without TLS when the server says
     /// `N` in `prefer` mode; for a session over TLS the watch refuses that ([`Rule::TlsOnly`]).
@@ -398,20 +417,9 @@ async fn open(t: &Target<'_>, tls: &Tls, runtime: &Handle) -> Result<PgConnectio
     info.local = way.is_socket() || reached.is_some_and(dbee_driver::tls::is_local);
     info.warnings.extend(dbee_driver::tls::prefer_warning(cfg.ssl_mode, over_tls, reached));
     let route = Route { host: cfg.host.clone(), way };
-    let canceller = Canceller { token: client.cancel_token(), tls: tls.clone(), over_tls, route, on_its_way: Arc::default() };
+    let canceller = Canceller { token: client.cancel_token(), tls: tls.clone(), over_tls, route, on_its_way: Arc::default(), asked: Arc::default() };
     let check_due = AtomicBool::new(false);
-    Ok(PgConnection {
-        client,
-        lock: Mutex::new(()),
-        info,
-        closed,
-        canceller,
-        read_only: cfg.read_only,
-        check_due,
-        visible_schemas,
-        status,
-        _task: task,
-    })
+    Ok(PgConnection { client, lock: Mutex::new(()), info, closed, canceller, read_only: cfg.read_only, check_due, visible_schemas, status, task })
 }
 
 /// Connects to the addresses `host` gives, in turn, as tokio-postgres does (TLS still checks

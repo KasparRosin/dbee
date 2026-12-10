@@ -2,6 +2,7 @@
 
 use super::{Bodies, DoubleQuote, ILike, InsertDefaults, LexRules, LikeOperators, Paging, Rules, Separator, StringLiteral, Values, quoted};
 use crate::SqlError;
+use crate::lexer::{Token, significant, word};
 use crate::refusal::{CHAIN, CHANGES_MODE, Code, ON, READ_WRITE, Refusal};
 use dbee_core::sort::Nulls;
 use dbee_core::{ColumnInfo, Operators};
@@ -47,13 +48,66 @@ pub(crate) const RULES: Rules = Rules {
         cr_ends_line_comment: true,
         nested_block_comments: true,
         executable_comments: false,
-        separator: Separator::Semicolon,
-        bodies: Bodies::None,
+        separator: Separator::SemicolonOutsideBrackets,
+        bodies: Bodies::Atomic,
         lookahead: 4,
     },
     keywords: KEYWORDS,
+    // A quoted name keeps its case; a name is cut to NAMEDATALEN - 1 = 63 bytes.
+    names_fold_case: false,
+    name_limit: Some(super::NameLimit::Bytes(63)),
+    begin_write: "BEGIN",
+    transactional_ddl: true,
     refuse,
 };
+
+/// `CREATE [OR REPLACE] FUNCTION | PROCEDURE`: a statement whose SQL-standard body (`BEGIN ATOMIC
+/// … END`, PostgreSQL 14 and newer) keeps its `;`s. Read by its first words as `psql` reads them.
+pub(super) fn routine_header(sql: &str, toks: &[Token], k: usize) -> bool {
+    let mut words = toks.get(k..).unwrap_or_default().iter().filter(|t| significant(t)).take(4).map(|t| word(sql, t).unwrap_or_default());
+    let is = |w: Option<&str>, x: &str| w.is_some_and(|w| w.eq_ignore_ascii_case(x));
+    let routine = |w: Option<&str>| is(w, "function") || is(w, "procedure");
+    if !is(words.next(), "create") {
+        return false;
+    }
+    match words.next() {
+        w if routine(w) => true,
+        w if is(w, "or") => is(words.next(), "replace") && routine(words.next()),
+        _ => false,
+    }
+}
+
+/// Counts the blocks of an SQL-standard body, so that dbee ends the statement where the server's
+/// grammar does: outside brackets, `BEGIN ATOMIC` opens a block, `CASE` one inside a block, and
+/// `END` closes one. A `BEGIN` without `ATOMIC` after it opens nothing: it is a name (a routine
+/// called `begin`, which pg_dump writes unquoted), and PostgreSQL has no other block there. `psql`
+/// counts every `BEGIN` and so joins such a routine to the statements after it.
+#[derive(Default)]
+pub(crate) struct Atomic {
+    pub(super) depth: usize,
+    brackets: usize,
+    /// The last significant token was a `BEGIN` outside brackets.
+    begin: bool,
+}
+
+impl Atomic {
+    pub(super) fn step(&mut self, sql: &str, toks: &[Token], k: usize) {
+        let Some(t) = toks.get(k) else { return };
+        let begin = std::mem::take(&mut self.begin);
+        match sql.get(t.range.clone()) {
+            Some("(") => self.brackets = self.brackets.saturating_add(1),
+            Some(")") => self.brackets = self.brackets.saturating_sub(1),
+            _ if self.brackets > 0 => {}
+            _ => match word(sql, t) {
+                Some(w) if w.eq_ignore_ascii_case("begin") => self.begin = true,
+                Some(w) if w.eq_ignore_ascii_case("atomic") && begin => self.depth = self.depth.saturating_add(1),
+                Some(w) if w.eq_ignore_ascii_case("case") && self.depth > 0 => self.depth = self.depth.saturating_add(1),
+                Some(w) if w.eq_ignore_ascii_case("end") => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+    }
+}
 
 /// `'value'`, but a dollar quote when it holds a backslash, whose tag occurs neither in the value
 /// nor across its end: no escape reaches the server then, so the value reads the same whatever
@@ -76,15 +130,83 @@ pub(super) fn literal(value: &str) -> Result<String, SqlError> {
     Ok(format!("{tag}{value}{tag}"))
 }
 
-/// `CAST(<literal> AS type_sql)`. `type_sql` comes from the server's `format_type` (or is a
-/// type without its length, from [`write_type`] or [`filter_type`]) and is used verbatim.
+/// `CAST(<literal> AS type_sql)`. `type_sql` comes from the server (its `format_type`, or a
+/// result column's type name quoted by dbee) or is a type without its length, from
+/// [`write_type`] or [`filter_type`]. Any role that may create a type names it, so `type_sql` is
+/// written only when it has the shape `format_type` gives ([`is_type_name`]); otherwise the
+/// literal goes uncast, which the column's type takes on assignment.
 fn typed(value: &str, type_sql: &str) -> Result<String, SqlError> {
-    Ok(format!("CAST({} AS {type_sql})", literal(value)?))
+    let literal = literal(value)?;
+    Ok(if is_type_name(type_sql) { format!("CAST({literal} AS {type_sql})") } else { literal })
+}
+
+/// True when `name` reads as a type name and nothing else: words of ASCII letters, digits, `_`
+/// and `$`, names in double quotes (`""` inside), `.` between them, spaces, a modifier of numbers
+/// in parentheses (`numeric(10,2)`) and array brackets (`[]`, `[3]`). That is every shape
+/// `format_type` writes (`character varying(20)[]`, `"My Schema"."t"`, `timestamp(3) with time
+/// zone`), and none of them can end the cast, open a comment or start another statement.
+pub(crate) fn is_type_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    let mut i = 0;
+    let mut any = false;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b' ' | b'.' => i += 1,
+            b'"' => {
+                i += 1;
+                loop {
+                    match b.get(i) {
+                        None | Some(0) => return false,
+                        Some(b'"') if b.get(i + 1) == Some(&b'"') => i += 2,
+                        Some(b'"') => break,
+                        Some(_) => i += 1,
+                    }
+                }
+                i += 1;
+                any = true;
+            }
+            b'(' | b'[' => {
+                let close = if c == b'(' { b')' } else { b']' };
+                i += 1;
+                while b.get(i).is_some_and(|d| d.is_ascii_digit() || (close == b')' && matches!(d, b',' | b' '))) {
+                    i += 1;
+                }
+                if b.get(i) != Some(&close) {
+                    return false;
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                while b.get(i).is_some_and(|d| d.is_ascii_alphanumeric() || matches!(d, b'_' | b'$')) {
+                    i += 1;
+                }
+                any = true;
+            }
+            _ => return false,
+        }
+    }
+    any
+}
+
+/// True when `name` reads as an operator named with its schema, as the catalog gives a type's own
+/// (`ext.=`, `"my ext".<`): a type name's words, then operator characters only, none of which
+/// starts a comment (`--`, `/*`).
+pub(crate) fn is_operator_name(name: &str) -> bool {
+    let start = name.find(|c: char| "+-*/<>=~!@#%^&|`?".contains(c)).unwrap_or(name.len());
+    let (schema, op) = name.split_at(start);
+    let schema_ok = schema.is_empty() || (schema.ends_with('.') && is_type_name(schema));
+    schema_ok && !op.is_empty() && op.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c)) && !op.contains("--") && !op.contains("/*")
 }
 
 /// A value to write, cast to [`write_type`].
 pub(super) fn value(column: &ColumnInfo, text: &str) -> Result<String, SqlError> {
     typed(text, write_type(column))
+}
+
+/// NULL cast to [`write_type`], when that reads as a type name.
+pub(super) fn null_value(column: &ColumnInfo) -> String {
+    let t = write_type(column);
+    if is_type_name(t) { format!("CAST(NULL AS {t})") } else { "NULL".to_string() }
 }
 
 /// A value of the row's key, cast to the column's own type: the server sent it, so it fits.
@@ -690,6 +812,18 @@ mod tests {
             ("order_status", "shop.order_status", "shop.order_status"),
         ] {
             assert_eq!(write_type(&column(type_sql, base)), write, "{base} {type_sql}");
+        }
+    }
+
+    /// An operator name the server sent is written outside quotes only in its catalog shape: an
+    /// operator, optionally after a schema; never a comment, a separator or other words.
+    #[test]
+    fn operator_names_only_in_their_catalog_shape() {
+        for ok in ["=", "<>", "<=", "pg_catalog.=", "public.<", "\"my schema\".>=", "~~", "@>"] {
+            assert!(is_operator_name(ok), "{ok}");
+        }
+        for bad in ["", "pg_catalog.", "x", "= 1", "=;", "=--", "-- x", "/*", "</*", "public=", "=\n"] {
+            assert!(!is_operator_name(bad), "{bad:?}");
         }
     }
 }

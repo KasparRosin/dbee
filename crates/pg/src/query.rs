@@ -33,6 +33,18 @@ pub async fn run_untyped(conn: &PgConnection, sql: &str, limits: Limits) -> Resu
     guard::after(conn, ran).await
 }
 
+/// `set_config(name, value, false)` through the extended protocol, both bound: one statement,
+/// whose values no quoting and no session setting (`client_encoding`, `standard_conforming_strings`)
+/// can change. What dbee refuses as `set_config` text is refused here too, and a read-only
+/// connection's mode is read back after it ([`crate::guard`]).
+pub async fn set_setting(conn: &PgConnection, name: &str, value: &str) -> Result<(), DbError> {
+    let as_text = |v: &str| dbee_sql::Dialect::Postgres.literal(v).map_err(|e| DbError::Other(e.to_string()));
+    let _guard = conn.lock().await?;
+    guard::before(conn, &format!("SELECT set_config({}, {}, false)", as_text(name)?, as_text(value)?)).await?;
+    let ran = conn.client().query("SELECT pg_catalog.set_config($1, $2, false)", &[&name, &value]).await.map(drop).map_err(|e| conn.error(&e));
+    guard::after(conn, ran).await
+}
+
 /// [`run_untyped`] for a caller that already holds the connection lock (an apply, which keeps
 /// it from `BEGIN` to `COMMIT`).
 pub(crate) async fn run_locked(conn: &PgConnection, sql: &str, limits: Limits) -> Result<ResultSet, DbError> {
@@ -137,7 +149,13 @@ pub(crate) async fn own_read(
 /// error (several statements, a syntax error, a lost connection): the connection stays usable.
 pub async fn describe(conn: &PgConnection, sql: &str) -> Option<Vec<Column>> {
     let Ok(_guard) = conn.lock().await else { return None };
-    let statement = conn.client().prepare(sql).await.ok()?;
+    describe_locked(conn, sql).await.ok()
+}
+
+/// [`describe`] for a caller that already holds the connection lock (a stream), with the
+/// prepare's error.
+pub(crate) async fn describe_locked(conn: &PgConnection, sql: &str) -> Result<Vec<Column>, DbError> {
+    let statement = conn.client().prepare(sql).await.map_err(|e| conn.error(&e))?;
     let columns = statement
         .columns()
         .iter()
@@ -153,7 +171,7 @@ pub async fn describe(conn: &PgConnection, sql: &str) -> Option<Vec<Column>> {
         .collect();
     // Dropping the statement sends its Close ahead of the next message on this connection.
     drop(statement);
-    Some(columns)
+    Ok(columns)
 }
 
 /// The type a domain is over (through domains over domains), else the type itself.

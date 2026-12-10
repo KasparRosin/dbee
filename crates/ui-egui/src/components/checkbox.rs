@@ -1,24 +1,66 @@
 //! The checkbox (`checkbox`): a 14 box and its label in `body`, 8 apart. Its label is reported to
-//! accessibility as written; its focus is a box around the box and the label together.
+//! accessibility as written; its focus is a box around the box and the label together. Besides on
+//! and off it has a mixed look (`[–]`), for an All over a list ticked in part
+//! ([`super::check_list`]).
 
-use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2};
+use egui::{Color32, CornerRadius, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2};
 
 use super::icon::Icon;
 use super::{Look, focus, painter};
-use crate::theme::size::{CHECKBOX_BOX, CHECKBOX_GAP, RADIUS_CONTROL};
-use crate::theme::{Text, tokens};
+use crate::theme::size::{CHECKBOX_BOX, CHECKBOX_GAP, CHECKBOX_MIXED_LINE, CHECKBOX_MIXED_W, RADIUS_CONTROL};
+use crate::theme::{Text, Tokens, tokens};
+
+/// What a checkbox's box shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    On,
+    Off,
+    /// Some of what it stands for is ticked: `ink`, with a dash.
+    Mixed,
+}
+
+/// Paints the 14 box `boxed` showing `tick`: on and mixed are `ink` (`text_faint` when off) with
+/// the check or an 8 wide dash in `on_ink`; off is `card` in a 1 px `line_strong` edge
+/// (`text_faint` when off).
+pub(super) fn paint_box(p: &Painter, t: &Tokens, boxed: Rect, tick: Tick, disabled: bool) {
+    let radius = CornerRadius::same(RADIUS_CONTROL);
+    match tick {
+        Tick::On | Tick::Mixed => {
+            p.rect_filled(boxed, radius, if disabled { t.text_faint } else { t.ink });
+            if tick == Tick::On {
+                Icon::CheckBox.paint(p, boxed.center(), t.on_ink);
+            } else {
+                let half = vec2(CHECKBOX_MIXED_W / 2.0, 0.0);
+                p.line_segment([boxed.center() - half, boxed.center() + half], Stroke::new(CHECKBOX_MIXED_LINE, t.on_ink));
+            }
+        }
+        Tick::Off => {
+            p.rect_filled(boxed, radius, t.card);
+            let edge = if disabled { t.text_faint } else { t.line_strong };
+            p.rect_stroke(boxed, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
+        }
+    }
+}
 
 /// A checkbox, 18 tall, ticking `checked` on a click or Space; off when added with
 /// `ui.add_enabled(false, …)`.
 pub struct Checkbox<'a> {
     checked: &'a mut bool,
     label: &'a str,
+    mixed: bool,
     look: Option<Look>,
 }
 
 impl<'a> Checkbox<'a> {
     pub fn new(checked: &'a mut bool, label: &'a str) -> Checkbox<'a> {
-        Checkbox { checked, label, look: None }
+        Checkbox { checked, label, mixed: false, look: None }
+    }
+
+    /// Draws the mixed look while `mixed` holds, whatever `checked` says; a click still flips
+    /// `checked`, so an All that is off or mixed turns on.
+    pub fn mixed(mut self, mixed: bool) -> Checkbox<'a> {
+        self.mixed = mixed;
+        self
     }
 
     /// Draws it with `look` whatever its response says (the showcase only).
@@ -45,16 +87,13 @@ impl Widget for Checkbox<'_> {
         }
         let t = tokens(ui.ctx());
         let p = painter(ui);
-        let radius = CornerRadius::same(RADIUS_CONTROL);
         let boxed = Rect::from_min_size(pos2(rect.left(), rect.center().y - CHECKBOX_BOX / 2.0), Vec2::splat(CHECKBOX_BOX));
-        if checked {
-            p.rect_filled(boxed, radius, if look.disabled { t.text_faint } else { t.ink });
-            Icon::CheckBox.paint(&p, boxed.center(), t.on_ink);
-        } else {
-            p.rect_filled(boxed, radius, t.card);
-            let edge = if look.disabled { t.text_faint } else { t.line_strong };
-            p.rect_stroke(boxed, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
-        }
+        let tick = match (self.mixed, checked) {
+            (true, _) => Tick::Mixed,
+            (false, true) => Tick::On,
+            (false, false) => Tick::Off,
+        };
+        paint_box(&p, t, boxed, tick, look.disabled);
         let colour = if look.disabled { t.text_faint } else { t.text };
         p.galley(pos2(boxed.right() + CHECKBOX_GAP, rect.center().y - words.size().y / 2.0), words, colour);
         if look.focused {

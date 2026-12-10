@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use dbee_testkit::{TestDb, unique};
+use dbee_ui_egui::tree::thousands;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::{Value as Json, json};
@@ -1133,13 +1134,13 @@ fn raw_mode_reads_as_sql() {
 #[test]
 fn a_lost_connection_greys_the_filters_with_the_reason_on_hover() {
     let db = dbee_testkit::require_testdb!();
+    let before = dbee_sessions(db.server("pg14").unwrap());
     let mut ui = Ui::connected_with(db, Setup { exclusive: true, ..Setup::default() });
     ui.open("shop", "orders");
     ui.until("the page", |ui| ui.table()["loading"].is_null());
     ui.click("filter-add");
     ui.frame();
-    let sql = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'dbee'";
-    dbee_testkit::psql(db.server("pg14").unwrap(), sql).unwrap();
+    end_own_sessions(db.server("pg14").unwrap(), &before);
     // The next page load finds the connection gone.
     ui.click("table-refresh");
     ui.until("the lost mark", |ui| ui.document()["connection"]["lost"] == true);
@@ -1715,19 +1716,6 @@ fn column_lines_are_one_pixel_wide() {
     assert_eq!(ui.harness.output().platform_output.cursor_icon, egui::CursorIcon::ResizeColumn, "the boundary resizes the column");
 }
 
-/// `n` with a comma between thousands, as the app writes counts.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// The tab's page has loaded, with rows.
 fn loaded(ui: &mut Ui) -> bool {
     let t = ui.table();
@@ -1866,17 +1854,14 @@ fn the_table_bar_matches_ta() {
     without_the_panel(&mut ui);
     assert_eq!(ui.value("table-view-data"), true);
     assert_eq!(ui.value("table-view-structure"), false);
-    for id in ["table-import", "table-export"] {
-        assert!(!enabled(&mut ui, id), "`{id}` off until M4");
-    }
-    for id in ["table-refresh", "row-add", "table-view-data", "table-view-structure"] {
+    for id in ["table-import", "table-export", "table-refresh", "row-add", "table-view-data", "table-view-structure"] {
         assert!(enabled(&mut ui, id), "`{id}` on");
     }
     let estimate = ui.value("page-count").as_str().unwrap_or_default().to_string();
     assert!(estimate.starts_with('~') && estimate.ends_with(" rows"), "the estimate: {estimate}");
     assert_eq!(ui.value("table-rows"), format!("1–100 of {estimate}"));
     assert!(!hover_says(&mut ui, "table-view-structure", "Structure: not now, the structure view comes in a later step."), "STRUCTURE on");
-    assert!(hover_says(&mut ui, "table-export", dbee_ui_egui::components::table_bars::EXPORT_LATER), "EXPORT says why");
+    assert!(hover_says(&mut ui, "table-import", "Import rows from a CSV or JSON file"), "IMPORT says what it does");
     ui.click("page-count");
     ui.until("the count", |ui| ui.table()["total"]["exact"].is_u64());
     ui.frame();
@@ -1899,6 +1884,14 @@ fn the_table_bar_on_a_view() {
     assert_eq!(ui.value("page-count"), "Count rows");
     assert!(!enabled(&mut ui, "row-add"), "+ ROW off on a view");
     assert!(hover_says(&mut ui, "row-add", "Cannot add a row now: views are read-only"), "+ ROW says why");
+    // A view takes no rows: IMPORT and File ▸ Import into Table… are off, and IMPORT says why.
+    assert!(!enabled(&mut ui, "table-import"), "IMPORT off on a view");
+    assert!(hover_says(&mut ui, "table-import", "order_totals is a view."), "IMPORT says why");
+    ui.click("menu-File");
+    ui.frame();
+    assert!(!enabled(&mut ui, "menu-table.import"), "Import into Table… off: {:?}", ui.tag("menu-table.import"));
+    ui.key("Escape");
+    ui.frame();
 }
 
 /// An empty table: its one page tells the count, `0 rows`, and there is nothing to count.
@@ -2540,6 +2533,40 @@ fn no_value_panel_control_overlaps_another() {
     ui.key("Escape");
     ui.frame();
     assert_eq!(ui.table()["edits"]["count"], 0, "nothing staged");
+}
+
+/// At 640 × 420 the table bar keeps IMPORT and EXPORT (their words may go, their icons stay):
+/// both whole inside the body, clear of the bar's other controls, with the value panel shut and
+/// open; a click on EXPORT opens its dialog.
+#[test]
+fn at_640_import_and_export_stay_in_the_table_bar() {
+    let db = dbee_testkit::require_testdb!();
+    let mut ui = Ui::connected_in(db, egui::vec2(640.0, 420.0));
+    ui.open("shop", "orders");
+    ui.until("the page", loaded);
+    let bar = ["table-refresh", "row-add", "page-count", "table-import", "table-export", "value-toggle"];
+    for on in [false, true] {
+        panel(&mut ui, on);
+        ui.frame();
+        let at = if on { "the panel open" } else { "the panel shut" };
+        let body = ui.tab_x();
+        for id in ["table-import", "table-export"] {
+            let r = ui.rect(id).unwrap_or_else(|| panic!("{at}: `{id}` drawn"));
+            assert!(r.left() >= body.min && r.right() <= body.max + 0.5, "{at}: `{id}` {r:?} whole inside the body {body:?}");
+            assert!(r.width() >= 26.0 && r.height() >= 26.0, "{at}: `{id}` whole: {r:?}");
+        }
+        let drawn: Vec<(&str, egui::Rect)> = bar.iter().filter_map(|id| ui.rect(id).map(|r| (*id, r))).collect();
+        for (i, (a, ra)) in drawn.iter().enumerate() {
+            for (b, rb) in &drawn[i + 1..] {
+                let o = ra.intersect(*rb);
+                assert!(!o.is_positive() || o.area() <= 0.5, "{at}: `{a}` {ra:?} over `{b}` {rb:?}");
+            }
+        }
+    }
+    panel(&mut ui, false);
+    ui.frame();
+    ui.click("table-export");
+    ui.until("the export dialog", |ui| ui.tag("dialog-file").is_some());
 }
 
 /// At 640 × 420 with the value panel shut the table bar keeps its controls: the view switch,

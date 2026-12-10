@@ -12,6 +12,9 @@
 //! - [`SqliteConnection::load_catalog`] reads `main`'s tables and views from `sqlite_schema` and
 //!   the pragmas.
 //! - [`Canceller`] interrupts the call running on a connection, never a later one.
+//! - A whole file, by SQLite itself: copied with `VACUUM INTO`, or made from the text of a `.sql`
+//!   file run statement by statement and checked ([`dbee_driver::Driver::copy_file`],
+//!   [`dbee_driver::Driver::run_file`]).
 //! - [`SqliteDriver`] puts all of it behind the driver interface.
 //!
 //! Logs carry error codes only: never file names, SQL text or cell values.
@@ -23,8 +26,10 @@ pub mod connect;
 pub mod driver;
 mod errors;
 mod query;
+mod stream;
 mod structure;
 mod values;
+mod whole;
 
 pub use connect::{BUSY_TIMEOUT, Canceller, SqliteConnection, connect};
 pub use driver::SqliteDriver;

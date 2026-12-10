@@ -13,11 +13,13 @@
 //! agent, so the real home, `~/.ssh`, SSH agent and keyring are never touched. Windows connect
 //! only to the Docker test servers: call `require_testdb!()` before any helper that names one.
 //!
-//! Killing backends: dbee connects with `application_name = 'dbee'`, so terminating its backends
-//! hits every dbee connection on the server, also those of the other tests of the same binary. So
-//! every window holds a process-wide lock until it drops: shared, or exclusive
-//! ([`Setup::exclusive`]) for a test that kills backends. Hold at most one window per thread at a
-//! time while a test of the binary takes the exclusive lock.
+//! Killing backends: every dbee connection is named `dbee` (`application_name`), so a test that
+//! ends its window's sessions ends only those that were not there before the window connected
+//! ([`end_own_sessions`]), never every `dbee` session: that would end the sessions of any dbee
+//! another test run or a person drives on the shared server. To keep the other tests of the binary
+//! out of that difference, every window holds a process-wide lock until it drops: shared, or
+//! exclusive ([`Setup::exclusive`]) for a test that ends sessions. Hold at most one window per
+//! thread at a time while a test of the binary takes the exclusive lock.
 #![allow(dead_code, reason = "each test binary uses some of these helpers")]
 
 use std::path::{Path, PathBuf};
@@ -72,6 +74,10 @@ pub struct Setup {
     /// What opens the pages the app opens; `None` keeps each address in [`Ui::opened`]. No window
     /// here starts the desktop's opener.
     pub browser: Option<Browser>,
+    /// `Some(folders)`: the session searches only these folders (and the user's pick) for the
+    /// database tools, as an isolated run does, and touches files only in the window's home.
+    /// `None`: the whole machine's search order.
+    pub tools: Option<Vec<PathBuf>>,
 }
 
 impl Default for Setup {
@@ -87,6 +93,7 @@ impl Default for Setup {
             app: None,
             updates: None,
             browser: None,
+            tools: None,
         }
     }
 }
@@ -125,17 +132,20 @@ impl Ui {
         };
         let home = setup.home.unwrap_or_else(|| temp_home(None, None));
         let secrets = setup.secrets.then(|| Arc::new(MemoryStore::default()));
-        let session = Session::new(SessionOptions {
+        let mut session = Session::new(SessionOptions {
             config_dir: Some(home.home.join("config")),
             secrets: secrets.clone().map(|s| s as Arc<dyn SecretStore>),
             ssh: SshEnv { ssh_dir: Some(home.ssh_dir()), agent: AgentSource::None },
             notify: None,
             allowed_targets: None,
-            allowed_dirs: None,
+            allowed_dirs: setup.tools.is_some().then(|| vec![home.home.clone()]),
             drivers: setup.drivers.unwrap_or_else(dbee_drivers::all),
             updates: setup.updates,
         })
         .unwrap();
+        if let Some(folders) = setup.tools {
+            session.set_tool_dirs(folders);
+        }
         let (tx, rx) = mpsc::channel();
         let app = match setup.app {
             Some(make) => make(session, rx),
@@ -315,6 +325,14 @@ impl Ui {
         self.tag(id).unwrap_or_else(|| panic!("no widget `{id}` was drawn"))["value"].clone()
     }
 
+    /// The `value`s of automation entries `ids`, all read from one drawn frame (one `ui.inspect`):
+    /// for things the window draws from the same state, which separate reads would take from
+    /// different frames while a job runs. Each must have been drawn.
+    pub fn values<const N: usize>(&mut self, ids: [&str; N]) -> [Json; N] {
+        let i = self.inspect();
+        ids.map(|id| tag_in(&i, id).unwrap_or_else(|| panic!("no widget `{id}` was drawn"))["value"].clone())
+    }
+
     /// The centre of automation entry `id`.
     pub fn centre(&mut self, id: &str) -> Pos2 {
         let tag = self.tag(id).unwrap_or_else(|| panic!("no widget `{id}`"));
@@ -322,25 +340,36 @@ impl Ui {
         Pos2::new(f(0) + f(2) / 2.0, f(1) + f(3) / 2.0)
     }
 
+    /// `ui.click` on `id`. A click on a widget drawn on when it was asked for must land: the
+    /// press goes where the widget is drawn in the frame before it, and the window says whether
+    /// the widget was still there and on. A click on a widget drawn off is a test of nothing
+    /// happening, and may meet nothing.
     pub fn click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id }));
+        self.click_with(id, json!({}));
     }
 
-    /// `ui.click` on `id` with more params (`count`, `button`, `modifiers`).
+    /// `ui.click` on `id` with more params (`count`, `button`, `modifiers`), as [`Ui::click`].
     pub fn click_with(&mut self, id: &str, params: Json) {
         let mut p = json!({ "id": id });
         if let (Some(p), Json::Object(extra)) = (p.as_object_mut(), params) {
             p.extend(extra);
         }
-        self.ok("ui.click", p);
+        let r = self.ok("ui.click", p);
+        assert!(r["on"] != true || r["landed"] == true, "the click on `{id}` did not land: the widget was gone or off when the press came ({r})");
     }
 
     pub fn right_click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id, "button": "right" }));
+        self.click_with(id, json!({ "button": "right" }));
     }
 
     pub fn double_click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id, "count": 2 }));
+        self.click_with(id, json!({ "count": 2 }));
+    }
+
+    /// Runs frames until `id` is drawn on (a dialog's answers held after it changed), then clicks it.
+    pub fn click_when_on(&mut self, id: &str) {
+        self.until(&format!("`{id}` on"), |ui| ui.tag(id).is_some_and(|t| t.get("enabled").is_none()));
+        self.click(id);
     }
 
     pub fn key(&mut self, key: &str) {
@@ -373,7 +402,16 @@ impl Ui {
     pub fn until(&mut self, what: &str, mut done: impl FnMut(&mut Ui) -> bool) {
         let start = Instant::now();
         while !done(self) {
-            assert!(start.elapsed() < WAIT, "gave up waiting for {what}");
+            if start.elapsed() >= WAIT {
+                // What the window shows then: its dialog, its notices and its footer's transfer.
+                let tags = self.inspect()["automation"].as_array().cloned().unwrap_or_default();
+                let shown: Vec<String> = tags
+                    .iter()
+                    .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("notice") || id.starts_with("status-transfer")))
+                    .map(|t| format!("{}: {}", t["id"], t["value"]))
+                    .collect();
+                panic!("gave up waiting for {what}; dialog {}, {shown:?}", self.inspect()["dialog"]);
+            }
             self.frame();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -880,4 +918,87 @@ impl Drop for Scratch {
             let _ = dbee_testkit::psql(pg14_server(db), &format!("DROP TABLE IF EXISTS scratch.{} CASCADE", self.0));
         }
     }
+}
+
+/// `sql` run on PostgreSQL server `server`'s database `database` through dbee's own driver, as
+/// the test servers' login; the first column of its first row, or empty. For a database a test
+/// made (the seed is only read).
+pub fn sql_on(db: &TestDb, server: &Server, database: &str, sql: &str) -> String {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut config = server_config(server);
+        config.database = database.into();
+        let target = dbee_driver::Target {
+            config: &config,
+            password: Some(&db.password),
+            tunnel: None,
+            purpose: dbee_driver::Purpose::Browse,
+            create_file: false,
+            allowed_dirs: None,
+        };
+        let conn = dbee_drivers::all().for_kind(DbKind::Postgres).unwrap().connect(target).await.unwrap_or_else(|e| panic!("{database}: {e}"));
+        let r = conn.run_untyped(sql, dbee_driver::QUERY_LIMITS).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        conn.close().await;
+        r.rows.first().and_then(|row| row.first()).and_then(Clone::clone).unwrap_or_default()
+    })
+}
+
+/// The pids of the sessions on `server` named `dbee` (every dbee connection carries the name),
+/// now.
+pub fn dbee_sessions(server: &Server) -> std::collections::BTreeSet<u32> {
+    let pids = dbee_testkit::psql(server, "SELECT pid FROM pg_stat_activity WHERE application_name = 'dbee'").unwrap();
+    pids.lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
+/// Ends the sessions an exclusive window opened on `server`, and no other: those named `dbee`
+/// that were not there `before` it connected ([`dbee_sessions`] taken then). Another window of
+/// the test binary can't be open meanwhile (the window holds [`Setup::exclusive`]'s lock), and the
+/// sessions of any other dbee on the server (a person's, another test run's) were there before or are
+/// not this window's start: ending every `dbee` session, as these tests did, ended theirs too.
+pub fn end_own_sessions(server: &Server, before: &std::collections::BTreeSet<u32>) {
+    let mine: Vec<String> = dbee_sessions(server).difference(before).map(u32::to_string).collect();
+    assert!(!mine.is_empty(), "the window has sessions of its own on {}", server.name);
+    let sql = format!("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid IN ({})", mine.join(", "));
+    dbee_testkit::psql(server, &sql).unwrap();
+}
+
+/// The import page scrolled down from its file bar, a wheel turn at a time, until `import-grid`
+/// shows at least `least` points of its height (at most six turns); `each` checked after every
+/// turn. Where the grid was drawn then.
+pub fn scroll_to_grid(ui: &mut Ui, least: f32, mut each: impl FnMut(&Ui)) -> egui::Rect {
+    let over = ui.drawn("import-file").right_center() + egui::vec2(8.0, 0.0);
+    for _ in 0..6 {
+        if ui.tag("import-grid").is_some_and(|g| g["visible"] != json!(false)) && ui.drawn("import-grid").height() >= least {
+            break;
+        }
+        ui.hover(over);
+        ui.frame_with(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..12 {
+            ui.frame();
+        }
+        each(ui);
+    }
+    ui.drawn("import-grid")
+}
+
+/// A folder `name` in `home` holding stand-in PostgreSQL tools (`pg_dump`, `pg_restore`, `psql`)
+/// that answer `--version` as `version` and fail at anything else; an empty folder for `None`.
+#[cfg(unix)]
+pub fn stub_tools(home: &Path, name: &str, version: Option<&str>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = home.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for tool in version.map_or(&[][..], |_| &["pg_dump", "pg_restore", "psql"][..]) {
+        let path = dir.join(tool);
+        let version = version.unwrap_or_default();
+        let text = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{tool} (PostgreSQL) {version}'; exit 0; fi\nexit 1\n");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
 }

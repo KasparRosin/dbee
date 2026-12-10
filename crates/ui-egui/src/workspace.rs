@@ -6,7 +6,8 @@
 //!   version, the link's security while it is weaker than fully checked, READ-ONLY when the
 //!   session is, SAVE CONNECTION while the saved list doesn't hold the connection (one opened
 //!   from a file, say), and at the right one activity ([`activity`]): a reconnect, the lost
-//!   connection with RECONNECT, the active tab's running job with its timer and CANCEL, or IN
+//!   connection with RECONNECT, the active tab's running job with its timer and CANCEL, the
+//!   connection's transfer (EXPORTING, IMPORTING: [`crate::transfers::activity`]), or IN
 //!   TRANSACTION;
 //! - the schema tree on the left ([`crate::tree`]);
 //! - the tabs strip, then the active tab, both from the tree's line to the window's right edge;
@@ -48,13 +49,18 @@
 //! `status-server`, `status-tls` (value: what
 //! protects the link, while it is weaker than fully checked), `status-read-only`, `status-save`,
 //! `status-job` (value: what runs, or `Reconnecting…`), `status-timer` (value: its words,
-//! `00:01.2`), `status-cancel`, `status-lost`, `status-reconnect`, `status-transaction`.
+//! `00:01.2`), `status-cancel`, `status-lost`, `status-reconnect`, `status-transaction`; for a
+//! transfer `status-transfer` (value: its whole sentence), `status-transfer-share` (value: `12 of
+//! 48`, `41%`), `status-transfer-object` (value: as written), `status-transfer-step` (value: the
+//! step's code: `committing`, `cleaning`) and `status-stopping`, with `status-timer` and
+//! `status-cancel` (off while it commits).
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use dbee_config::ConnectionConfig;
+use dbee_config::{ConnectionConfig, DbKind};
+use dbee_engine::transfers::TransferFrom;
 use dbee_engine::{JobId, Session, State, Tab, TabId, TlsState, TransactionState, Which};
 use dbee_sql::filter::Condition;
 use egui::{Align, Frame, Layout, Rect, Sense, UiBuilder, WidgetInfo, WidgetType, pos2, vec2};
@@ -72,7 +78,7 @@ use crate::quiet::{Quiet, Watch};
 use crate::table_tab::{self, Grids};
 use crate::theme::size::{KEYCAP_GAP, KEYCAP_H, NO_TAB_GAP, NO_TAB_ROW_GAP, NO_TAB_W, SIDEBAR_MAX_W, SIDEBAR_MIN_W, SIDEBAR_W, SLIM_BAR_H, TAB_H};
 use crate::theme::{self, Text, Words};
-use crate::tree::{self, MenuState, Refresh, Tree, TreeAct};
+use crate::tree::{self, MenuRow, MenuState, Refresh, RowTransfer, Tree, TreeAct};
 use crate::{DbeeApp, menu, structure_view};
 
 /// The status bar's height.
@@ -80,6 +86,8 @@ pub(crate) const STATUS_H: f32 = SLIM_BAR_H;
 
 /// The reconnect's command: the status bar shows it while it runs.
 const RECONNECT: &str = "connection.reconnect";
+/// What the window times a transfer's job by ([`crate::quiet`]).
+const TRANSFER: &str = "transfer";
 /// The tree's refresh: the window times it to show `LOADING` ([`crate::quiet`]).
 const REFRESH: &str = "schema.refresh";
 
@@ -98,6 +106,9 @@ pub(crate) struct Workspace {
     /// The query tab whose editor was given the keyboard when it became the active one; `None`
     /// while no query tab is active.
     pub focused_query: Option<TabId>,
+    /// The active tab as the workspace last drew it, and the one active before it: an import
+    /// page goes back to the tab it was opened from ([`crate::import_tab`]).
+    pub active: (Option<TabId>, Option<TabId>),
     /// The connection this state belongs to; another one starts afresh.
     connection: Option<String>,
 }
@@ -116,6 +127,7 @@ impl Workspace {
 struct TabView {
     id: TabId,
     query: bool,
+    import: bool,
     /// What the tab shows: `orders [2]`.
     title: String,
     hover: String,
@@ -145,6 +157,7 @@ pub fn tab_title(tab: &Tab) -> String {
             n => format!("{} [{n}]", t.table.name),
         },
         Tab::Query(q) => q.title.clone(),
+        Tab::Import(_) => tab.title(),
     }
 }
 
@@ -153,6 +166,7 @@ pub(crate) fn dirty(tab: &Tab) -> bool {
     match tab {
         Tab::Table(t) => t.has_staged_edits(),
         Tab::Query(q) => !q.text.trim().is_empty(),
+        Tab::Import(_) => false,
     }
 }
 
@@ -161,6 +175,7 @@ pub(crate) fn jobs(tab: &Tab) -> Vec<JobId> {
     match tab {
         Tab::Table(t) => [t.loading, t.counting, t.applying, t.structure.loading].into_iter().flatten().collect(),
         Tab::Query(q) => q.running.into_iter().collect(),
+        Tab::Import(i) => [i.previewing, i.running].into_iter().flatten().collect(),
     }
 }
 
@@ -195,6 +210,8 @@ pub fn live_job(session: &Session) -> Option<LiveJob> {
             }
         }
         Tab::Query(q) => q.running.map(|j| job("Running ", &q.title, "query.cancel", j)),
+        // Its import is a transfer: the footer shows it as one.
+        Tab::Import(_) => None,
     }
 }
 
@@ -222,25 +239,50 @@ pub(crate) fn address(config: &ConnectionConfig, home: Option<&Path>) -> Option<
     (!address.text().is_empty() && address.text() != config.name).then_some(address)
 }
 
-/// What the status bar shows at its right, one at a time, the first that holds: a reconnect
+/// What the status bar shows at its right, one at a time ([`first_activity`]): a reconnect
 /// running (at once, its timer once it has gone 300 ms), the connection lost, the active tab's
-/// live job once it has gone 300 ms (with its timer and the command that cancels it), a
-/// transaction open or failed on the connection's query session. The job comes before the
-/// transaction, which lasts, so its CANCEL is never hidden.
+/// live job once it has gone 300 ms (with its timer and the command that cancels it), a transfer,
+/// a transaction open or failed on the connection's query session.
 fn activity(session: &Session, quiet: &mut Quiet, ctx: &egui::Context) -> Option<(Activity, Option<&'static str>)> {
     let c = session.state().connection(Which::Active)?;
-    if let Some(job) = session.running_job(RECONNECT) {
-        return Some((Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
-    }
-    if c.lost {
-        return Some((Activity::Disconnected, None));
-    }
-    let tab = session.state().active_tab().map(Tab::id);
-    let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));
-    if let Some((job, elapsed)) = shown {
-        return Some((Activity::Job { text: job.text, elapsed, cancel: job.cancel.is_some() }, job.cancel));
-    }
-    c.transaction().filter(|t| matches!(t.state, TransactionState::Open | TransactionState::Failed)).map(|_| (Activity::InTransaction, None))
+    let reconnecting =
+        session.running_job(RECONNECT).map(|job| (Activity::Reconnecting { elapsed: quiet.past(ctx, Watch::Command(RECONNECT, job)) }, None));
+    // The active connection's transfer, once it has run 300 ms; its clock runs even while an
+    // activity before it shows.
+    let transfer = crate::transfers::running(session.state()).and_then(|t| {
+        let whole = crate::transfers::whole(session.state(), t);
+        quiet
+            .past(ctx, Watch::Command(TRANSFER, t.job))
+            .map(|elapsed| crate::transfers::activity(&crate::transfers::Snapshot::of(t), whole.as_ref(), elapsed))
+    });
+    let job = || {
+        let tab = session.state().active_tab().map(Tab::id);
+        let shown = live_job(session).zip(tab).and_then(|(job, tab)| quiet.past(ctx, Watch::Tab(tab, job.job)).map(|e| (job, e)));
+        shown.map(|(job, elapsed)| (Activity::Job { text: job.text, elapsed, cancel: job.cancel.is_some() }, job.cancel))
+    };
+    let transaction = c.transaction().is_some_and(|t| matches!(t.state, TransactionState::Open | TransactionState::Failed));
+    first_activity(reconnecting, c.lost, job, transfer, transaction)
+}
+
+/// The first activity that holds, in this order: a reconnect, the connection lost, the active
+/// tab's job, a transfer, IN TRANSACTION. The job and the transfer come before the transaction,
+/// which lasts, so their CANCEL is never hidden. The job is looked at only when nothing before it
+/// holds.
+fn first_activity<A>(
+    reconnecting: Option<(Activity, A)>,
+    lost: bool,
+    job: impl FnOnce() -> Option<(Activity, A)>,
+    transfer: Option<(Activity, A)>,
+    transaction: bool,
+) -> Option<(Activity, A)>
+where
+    A: Default,
+{
+    reconnecting
+        .or_else(|| lost.then(|| (Activity::Disconnected, A::default())))
+        .or_else(job)
+        .or(transfer)
+        .or_else(|| transaction.then(|| (Activity::InTransaction, A::default())))
 }
 
 /// What the user did outside the tree and the menus this frame.
@@ -253,6 +295,8 @@ enum Act {
     Cancel(&'static str),
     Reconnect,
     SaveOpen,
+    /// The footer's transfer word was clicked: its tab comes forward.
+    ShowTransfer,
 }
 
 /// Draws the workspace and acts on it.
@@ -267,6 +311,10 @@ pub(crate) fn screen(app: &mut DbeeApp, ui: &mut egui::Ui) {
     app.view.work.grids.retain(|id, _| tabs.iter().any(|t| t.id() == *id));
     app.view.work.structures.retain(|id, _| tabs.iter().any(|t| t.id() == *id));
     app.view.work.queries.retain(|id, _| tabs.iter().any(|t| t.id() == *id));
+    let active = app.session.state().active;
+    if app.view.work.active.0 != active {
+        app.view.work.active = (active, app.view.work.active.0);
+    }
     egui::Panel::top("dbee-menubar").exact_size(SLIM_BAR_H).show_separator_line(false).frame(Frame::NONE).show(ui, |ui| menu::bar(app, ui));
     let mut acts = Vec::new();
     // The status bar's room now and its contents last, so Tab reaches it after the tab's controls.
@@ -311,6 +359,13 @@ pub(crate) fn screen(app: &mut DbeeApp, ui: &mut egui::Ui) {
             Act::SaveOpen => {
                 app.start("connection.saveOpen", json!({}), Origin::Menu);
             }
+            Act::ShowTransfer => {
+                let state = app.session.state();
+                let tab = crate::transfers::running(state).and_then(|t| crate::transfers::tab_of(state, t));
+                if let Some(tab) = tab.filter(|tab| state.active != Some(*tab)) {
+                    app.start("tab.activate", json!({ "tab": tab }), Origin::Menu);
+                }
+            }
         }
     }
 }
@@ -351,8 +406,27 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
         let r = r.hint("Add this connection to the saved ones");
         tags.tag_value("status-save", &r, "Save connection");
     }
-    if let (Some((Activity::Job { elapsed, .. } | Activity::Reconnecting { elapsed: Some(elapsed) }, _)), Some(r)) = (&activity, &shown.timer) {
-        tags.tag_value("status-timer", r, status::timer(*elapsed));
+    let elapsed = match activity.as_ref().map(|(a, _)| a) {
+        Some(Activity::Job { elapsed, .. } | Activity::Reconnecting { elapsed: Some(elapsed) }) => Some(*elapsed),
+        Some(Activity::Exporting(t) | Activity::Importing(t)) => t.elapsed,
+        _ => None,
+    };
+    if let (Some(elapsed), Some(r)) = (elapsed, &shown.timer) {
+        tags.tag_value("status-timer", r, status::timer(elapsed));
+    }
+    if let Some(Activity::Exporting(t) | Activity::Importing(t)) = activity.as_ref().map(|(a, _)| a) {
+        if let (Some(r), Some(share)) = (&shown.share, t.share) {
+            tags.tag_value("status-transfer-share", r, share.words());
+        }
+        if let (Some(r), Some(object)) = (&shown.object, &t.object) {
+            tags.tag_value("status-transfer-object", r, object.as_str());
+        }
+        if let (Some(r), Some(step)) = (&shown.step, t.step) {
+            tags.tag_value("status-transfer-step", r, step.id());
+        }
+        if let Some(r) = &shown.stopping {
+            tags.tag_value("status-stopping", r, "Stopping");
+        }
     }
     let words = shown.activity.as_ref();
     match (activity.as_ref(), words) {
@@ -360,16 +434,20 @@ fn status_bar(app: &mut DbeeApp, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<A
         (Some((Activity::Reconnecting { .. }, _)), Some(r)) => tags.tag_value("status-job", r, "Reconnecting…"),
         (Some((Activity::Job { text, .. }, _)), Some(r)) => tags.tag_value("status-job", r, text.to_string()),
         (Some((Activity::InTransaction, _)), Some(r)) => tags.tag_value("status-transaction", r, "In transaction"),
+        (Some((Activity::Exporting(t) | Activity::Importing(t), _)), Some(r)) => tags.tag_value("status-transfer", r, t.sentence.as_str()),
         _ => {}
     }
     match (activity.as_ref(), &shown.button) {
         (Some((Activity::Disconnected, _)), Some(r)) => tags.tag_value("status-reconnect", r, "Reconnect"),
-        (Some((Activity::Job { .. }, Some(_))), Some(r)) => tags.tag_value("status-cancel", r, "Cancel"),
+        (Some((Activity::Job { .. } | Activity::Exporting(_) | Activity::Importing(_), Some(_))), Some(r)) => {
+            tags.tag_value("status-cancel", r, "Cancel")
+        }
         _ => {}
     }
     match shown.act {
         Some(status::Act::SaveConnection) => acts.push(Act::SaveOpen),
         Some(status::Act::Reconnect) => acts.push(Act::Reconnect),
+        Some(status::Act::ShowTransfer) => acts.push(Act::ShowTransfer),
         Some(status::Act::Cancel) => {
             if let Some((_, Some(command))) = &activity {
                 acts.push(Act::Cancel(command));
@@ -402,11 +480,26 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
     let menu = if app.view.work.tree.menu_open() || ui.input(|i| i.pointer.secondary_released()) {
         let commands = app.commands();
         let why = |id: &str| commands.iter().find(|c| c.id == id).and_then(|c| (!c.enabled).then(|| c.disabled_reason.clone().unwrap_or_default()));
-        MenuState { open: why("table.open"), new_query: why("tab.newQuery"), copy_name: why("clipboard.copyName") }
+        // The export and import items say why in plain sentences.
+        let words = |id: &str| why(id).map(|w| crate::transfers::words(&w));
+        let kind = app.session.state().connection(Which::Active).map(|c| c.config.kind);
+        MenuState {
+            open: why("table.open"),
+            new_query: why("tab.newQuery"),
+            copy_name: why("clipboard.copyName"),
+            export: words("table.export"),
+            import: words("table.import"),
+            export_tables: words("schema.exportTables"),
+            import_new_table: words("schema.importNewTable"),
+            export_database: words("database.export"),
+            import_database: words("database.import"),
+            databases: matches!(kind, Some(DbKind::MySql | DbKind::MariaDb)),
+        }
     } else {
         MenuState::default()
     };
     app.view.work.tree.menu = menu;
+    app.view.work.tree.transfer = row_transfer(app.session.state());
     let mut acts = Vec::new();
     {
         let DbeeApp { view, tags, .. } = app;
@@ -430,8 +523,47 @@ fn side(app: &mut DbeeApp, ui: &mut egui::Ui) {
             TreeAct::Refresh => {
                 app.start(REFRESH, json!({}), Origin::Menu);
             }
+            // Menu-style: each opens its dialog or page (`dialog: true`).
+            TreeAct::Export(table) => {
+                // The whole table, whatever a tab of it shows: the engine's data has no `tab`.
+                app.start("table.export", json!({ "schema": table.schema, "table": table.name, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::Import(table) => {
+                app.start("table.import", json!({ "schema": table.schema, "table": table.name, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ExportTables(schema) => {
+                app.start("schema.exportTables", json!({ "schema": schema, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ImportNewTable(schema) => {
+                app.start("schema.importNewTable", json!({ "schema": schema, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ExportDatabase(database) => {
+                app.start("database.export", json!({ "database": database, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::ImportDatabase(database) => {
+                app.start("database.import", json!({ "database": database, "dialog": true }), Origin::Menu);
+            }
+            TreeAct::CancelTransfer(export) => {
+                app.start(if export { "export.cancel" } else { "import.cancel" }, json!({}), Origin::Menu);
+            }
         }
     }
+}
+
+/// The tree row of what the active connection's transfer runs from, while it runs: a table's, a
+/// schema's, or on MySQL and MariaDB a database's (its schema row), wherever it was started: the
+/// File menu's Export Database… on MySQL spins the database's row too. One from a tab has none,
+/// nor a PostgreSQL or SQLite database's.
+fn row_transfer(state: &State) -> Option<RowTransfer> {
+    let c = state.connection(Which::Active)?;
+    let t = state.transfers.iter().find(|t| t.connection == c.id)?;
+    let row = match &t.from {
+        TransferFrom::Table(table) => MenuRow::Table(table.clone()),
+        TransferFrom::Schema(schema) => MenuRow::Schema(schema.clone()),
+        TransferFrom::Database(Some(database)) if matches!(c.config.kind, DbKind::MySql | DbKind::MariaDb) => MenuRow::Schema(database.clone()),
+        TransferFrom::Database(_) | TransferFrom::Tab(_) => return None,
+    };
+    Some(RowTransfer { export: t.kind.is_export(), database: matches!(t.from, TransferFrom::Database(_)), row })
 }
 
 /// The tabs strip ([`tab::Strip`]); where it ends below.
@@ -445,6 +577,7 @@ fn strip(app: &mut DbeeApp, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> f32 {
         .map(|tab| TabView {
             id: tab.id(),
             query: matches!(tab, Tab::Query(_)),
+            import: matches!(tab, Tab::Import(_)),
             title: tab_title(tab),
             hover: tab.title(),
             active: st.active == Some(tab.id()),
@@ -454,7 +587,11 @@ fn strip(app: &mut DbeeApp, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> f32 {
         .collect();
     let tags = &mut app.tags;
     let strip = tabs.iter().map(|view| {
-        let one = if view.query { tab::Tab::query(&view.title) } else { tab::Tab::table(&view.title) };
+        let one = match (view.query, view.import) {
+            (true, _) => tab::Tab::query(&view.title),
+            (_, true) => tab::Tab::import(&view.title),
+            _ => tab::Tab::table(&view.title),
+        };
         one.id_salt(view.id.0).active(view.active).unsaved(view.dirty).busy(view.busy)
     });
     let shown = tab::Strip::new(strip.collect()).show(ui, |i, shown| {
@@ -495,13 +632,13 @@ fn strip(app: &mut DbeeApp, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> f32 {
 /// The active tab's body (see the module docs) from `top`, the strip's line, or the ways to start
 /// when no tab is open. Whether the tab drew the value panel.
 fn body(app: &mut DbeeApp, ui: &mut egui::Ui, top: f32, acts: &mut Vec<Act>) -> bool {
-    let active = app.session.state().active_tab().map(|tab| (tab.id(), matches!(tab, Tab::Query(_))));
-    if active.is_none_or(|(_, query)| !query) {
+    let active = app.session.state().active_tab().map(|tab| (tab.id(), matches!(tab, Tab::Query(_)), matches!(tab, Tab::Import(_))));
+    if active.is_none_or(|(_, query, _)| !query) {
         // The next query tab to become the active one takes the keyboard.
         app.view.work.focused_query = None;
         app.view.query_cursor = None;
     }
-    let Some((id, query)) = active else {
+    let Some((id, query, import)) = active else {
         no_tab(app, ui, acts);
         return false;
     };
@@ -509,7 +646,11 @@ fn body(app: &mut DbeeApp, ui: &mut egui::Ui, top: f32, acts: &mut Vec<Act>) -> 
     let room = ui.available_rect_before_wrap();
     let content = Rect::from_min_max(egui::pos2(room.left(), top.min(room.top())), room.max);
     let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("dbee-tab-body").max_rect(content).layout(Layout::top_down(Align::Min)));
-    if query { query_tab::show(app, &mut ui, id) } else { table_tab::show(app, &mut ui, id) }
+    match (query, import) {
+        (true, _) => query_tab::show(app, &mut ui, id),
+        (_, true) => crate::import_tab::show(app, &mut ui, id),
+        _ => table_tab::show(app, &mut ui, id),
+    }
 }
 
 /// The ways to start with no tab open, in order: the words, and the command.
@@ -589,6 +730,37 @@ mod tests {
     use dbee_sql::filter::{Filter, Op};
 
     use super::*;
+
+    #[test]
+    fn the_footer_shows_one_activity_in_its_order() {
+        use crate::components::status::{Activity, Transfer};
+        let s = std::time::Duration::from_millis;
+        let reconnecting = || Some((Activity::Reconnecting { elapsed: None }, None::<&str>));
+        let job = || Some((Activity::Job { text: "Counting rows".into(), elapsed: s(400), cancel: true }, Some("query.cancel")));
+        let export = || Some((Activity::Exporting(Transfer::default()), Some("export.cancel")));
+        let kind = |a: Option<(Activity, Option<&str>)>| a.map(|(a, _)| std::mem::discriminant(&a));
+        let d = |a: Activity| Some(std::mem::discriminant(&a));
+        assert_eq!(kind(first_activity(reconnecting(), true, job, export(), true)), d(Activity::Reconnecting { elapsed: None }));
+        assert_eq!(kind(first_activity(None, true, job, export(), true)), d(Activity::Disconnected));
+        assert_eq!(kind(first_activity(None, false, job, export(), true)), d(Activity::Job { text: "".into(), elapsed: s(0), cancel: false }));
+        let transfer = first_activity(None, false, || None, export(), true);
+        assert_eq!(transfer.as_ref().map(|(_, c)| *c), Some(Some("export.cancel")), "a transfer before IN TRANSACTION, with its cancel");
+        assert_eq!(kind(transfer), d(Activity::Exporting(Transfer::default())));
+        assert_eq!(kind(first_activity(None, false, || None, None, true)), d(Activity::InTransaction));
+        assert_eq!(kind(first_activity::<Option<&str>>(None, false, || None, None, false)), None);
+        let mut looked = false;
+        first_activity(
+            None,
+            true,
+            || {
+                looked = true;
+                job()
+            },
+            None,
+            false,
+        );
+        assert!(!looked, "the job is not looked at while the connection is lost");
+    }
 
     #[test]
     fn the_address_is_the_connection_as_typed() {

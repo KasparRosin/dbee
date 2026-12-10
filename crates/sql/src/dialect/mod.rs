@@ -33,6 +33,15 @@ impl Dialect {
     }
 }
 
+/// The longest name an engine keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameLimit {
+    /// At most this many bytes of UTF-8 (Postgres: 63; a longer name is cut).
+    Bytes(usize),
+    /// At most this many characters (MySQL and MariaDB: 64; a longer name is refused).
+    Chars(usize),
+}
+
 /// How one engine writes and reads SQL. Each engine's `RULES` names every field.
 pub(crate) struct Rules {
     /// The quote around an identifier; one inside it is doubled.
@@ -79,6 +88,14 @@ pub(crate) struct Rules {
     pub lex: LexRules,
     /// The keywords for highlighting: lowercase, sorted, unique.
     pub keywords: &'static [&'static str],
+    /// Two column names that differ only in ASCII case name one column.
+    pub names_fold_case: bool,
+    /// The longest name the engine keeps, if it has a limit.
+    pub name_limit: Option<NameLimit>,
+    /// [`Dialect::begin_write`].
+    pub begin_write: &'static str,
+    /// [`Dialect::transactional_ddl`].
+    pub transactional_ddl: bool,
     /// Why a statement is not sent, on a connection that is read-only or not ([`Dialect::refusal`]).
     pub refuse: fn(&Code<'_>, bool) -> Option<Refusal>,
 }
@@ -216,6 +233,9 @@ pub(crate) enum DoubleQuote {
 pub(crate) enum Separator {
     /// `;`.
     Semicolon,
+    /// `;` outside brackets: a rule's actions in brackets keep theirs, as the server's grammar
+    /// and `psql` read them.
+    SemicolonOutsideBrackets,
     /// `;`, or what a `DELIMITER` line sets.
     DelimiterCommand,
 }
@@ -228,6 +248,8 @@ pub(crate) enum Bodies {
     Compound,
     /// Triggers, their bodies plain statements (SQLite).
     TriggerOnly,
+    /// Functions and procedures with an SQL-standard body, `BEGIN ATOMIC … END` (PostgreSQL).
+    Atomic,
 }
 
 /// The body of the statement being split, counting its blocks.
@@ -236,6 +258,7 @@ pub(crate) enum Body {
     Plain,
     Compound(mysql::Compound),
     Trigger(sqlite::Trigger),
+    Atomic(postgres::Atomic),
 }
 
 impl Bodies {
@@ -244,7 +267,8 @@ impl Bodies {
         match self {
             Bodies::Compound if mysql::routine_header(sql, toks, k) => Body::Compound(mysql::Compound::default()),
             Bodies::TriggerOnly if sqlite::trigger_header(sql, toks, k) => Body::Trigger(sqlite::Trigger::default()),
-            Bodies::None | Bodies::Compound | Bodies::TriggerOnly => Body::Plain,
+            Bodies::Atomic if postgres::routine_header(sql, toks, k) => Body::Atomic(postgres::Atomic::default()),
+            Bodies::None | Bodies::Compound | Bodies::TriggerOnly | Bodies::Atomic => Body::Plain,
         }
     }
 }
@@ -256,6 +280,7 @@ impl Body {
             Body::Plain => 0,
             Body::Compound(c) => c.depth,
             Body::Trigger(t) => t.depth,
+            Body::Atomic(a) => a.depth,
         }
     }
 
@@ -265,6 +290,7 @@ impl Body {
             Body::Plain => {}
             Body::Compound(c) => c.step(sql, toks, k),
             Body::Trigger(t) => t.step(sql, toks, k),
+            Body::Atomic(a) => a.step(sql, toks, k),
         }
     }
 }
@@ -315,6 +341,32 @@ impl Dialect {
         self.rules().keywords.binary_search_by(|k| k.bytes().cmp(word.bytes().map(|b| b.to_ascii_lowercase()))).is_ok()
     }
 
+    /// What two column names that name one column have in common: the name itself, or on an
+    /// engine that ignores case in column names, the name with its ASCII letters in lower case.
+    pub fn column_key(self, name: &str) -> String {
+        if self.rules().names_fold_case { name.to_ascii_lowercase() } else { name.to_owned() }
+    }
+
+    /// `name` with `suffix` after it, `name` cut short (on a character) where the two would pass
+    /// the engine's limit for a name.
+    pub fn name_with_suffix(self, name: &str, suffix: &str) -> String {
+        let keep = match self.rules().name_limit {
+            None => name.len(),
+            Some(NameLimit::Bytes(max)) => {
+                let mut end = max.saturating_sub(suffix.len()).min(name.len());
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                end
+            }
+            Some(NameLimit::Chars(max)) => {
+                let chars = max.saturating_sub(suffix.chars().count());
+                name.char_indices().nth(chars).map_or(name.len(), |(at, _)| at)
+            }
+        };
+        format!("{}{suffix}", name.get(..keep).unwrap_or_default())
+    }
+
     /// `"name"` or `` `name` ``, the engine's quote doubled inside it. NUL is an error.
     pub fn ident(self, name: &str) -> Result<String, SqlError> {
         quoted(name, self.rules().ident_quote)
@@ -345,6 +397,36 @@ impl Dialect {
             (Values::BareNumbers, _) if sqlite::is_bare_number(column, text) => Ok(text.to_string()),
             (Values::Literal | Values::BareNumbers, _) => self.literal(text),
         }
+    }
+
+    /// A value as an exported file writes it: [`Dialect::value`], but a number column's plain
+    /// decimal goes in bare where values are literals (MySQL and MariaDB), as SQLite's do. Postgres
+    /// keeps its cast, which reads the server's text exactly.
+    pub fn export_value(self, column: &ColumnInfo, text: &str) -> Result<String, SqlError> {
+        match self.rules().values {
+            Values::Literal if sqlite::is_bare_number(column, text) => Ok(text.to_string()),
+            _ => self.value(column, text),
+        }
+    }
+
+    /// NULL for the column: on Postgres cast to the type a value of it is written as, so a column
+    /// of a derived table whose rows are all NULL still has the column's type.
+    pub fn null_value(self, column: &ColumnInfo) -> String {
+        match self.rules().values {
+            Values::Cast => postgres::null_value(column),
+            Values::Literal | Values::BareNumbers => "NULL".to_string(),
+        }
+    }
+
+    /// The statement that opens a transaction that writes: SQLite's takes the write lock at once,
+    /// so no other writer comes between a read of the table and the writes that follow it.
+    pub fn begin_write(self) -> &'static str {
+        self.rules().begin_write
+    }
+
+    /// `CREATE TABLE` is undone by a rollback (Postgres, SQLite); MySQL commits before it.
+    pub fn transactional_ddl(self) -> bool {
+        self.rules().transactional_ddl
     }
 
     /// A value of the row's key, which the server sent.
@@ -405,6 +487,10 @@ impl Dialect {
                     _ => &None,
                 };
                 let named = named.clone().ok_or_else(|| SqlError::NoComparison { type_name: column.label().to_owned(), op: op.symbol() })?;
+                // Names the server sent, written outside any quotes: only in their catalog shapes.
+                if !postgres::is_type_name(base) || !postgres::is_operator_name(&named) {
+                    return Err(SqlError::UnsafeName(format!("{base} {named}")));
+                }
                 Ok(Some((format!("CAST({column_sql} AS {base})"), named)))
             }
         }

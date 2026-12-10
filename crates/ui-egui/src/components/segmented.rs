@@ -528,4 +528,29 @@ mod tests {
             assert!(h.query_by_label("PASSWORD").is_none(), "{theme:?}: its words as written");
         }
     }
+
+    #[test]
+    fn over_an_option_nothing_is_chosen_until_a_click() {
+        // The same-key choice before a choice: a Segmented over `Option<_>` starting at `None`
+        // draws no segment chosen (no `ink` ground); a click chooses that one.
+        const SAME_KEY: [(Option<u8>, &str); 3] = [(Some(0), "Stop"), (Some(1), "Update"), (Some(2), "Skip")];
+        for (theme, t) in both() {
+            let mut h = harness(theme, (None::<u8>, Rect::NOTHING), |ui, (chosen, at)| {
+                ui.add_space(ROOM);
+                *at = Segmented::caps(chosen, &SAME_KEY).show(ui).row.rect;
+            });
+            h.run();
+            let at = h.state().1;
+            assert!(
+                fills_in(&h.output().shapes, at).iter().all(|(_, c)| *c != t.ink),
+                "{theme:?}: none chosen: {:?}",
+                fills_in(&h.output().shapes, at)
+            );
+            h.get_by_label("Update").click();
+            h.run();
+            h.run();
+            assert_eq!(h.state().0, Some(1), "{theme:?}: the click chose Update");
+            assert!(fills_in(&h.output().shapes, at).iter().any(|(_, c)| *c == t.ink), "{theme:?}: drawn chosen");
+        }
+    }
 }

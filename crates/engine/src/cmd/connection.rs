@@ -1245,6 +1245,71 @@ fn start_open(s: &mut Session, mut config: ConnectionConfig, create_file: bool, 
     Ok(Outcome::Started(job))
 }
 
+/// Opens `config` in place of connection `closing` under a new id, unsaved, with `credentials`
+/// first and then what the secret store keeps for `config.id` (as [`reuse`] allows it): the open
+/// job of `connection.openDatabase`. Nothing is kept or saved. `closing` closes only once the new
+/// connection is open: an open that fails or is cancelled leaves it as it was.
+///
+/// `first` is the transaction of `closing`'s query session the job ends before it opens
+/// ([`query::end_first`]): an end that fails opens nothing and is the job's error, and the result
+/// says how it ended as a close's does. `stopping` are `closing`'s transfers: once the new
+/// connection is open they are stopped and waited for, as a close waits
+/// ([`query::stop_and_wait`]). One that has not ended by then keeps `closing` open and the new
+/// connection is closed again (`transferStillStopping`): closing would leave a transfer writing
+/// through a connection the user no longer sees.
+pub(crate) fn reopen_unsaved(
+    s: &mut Session,
+    closing: ConnectionId,
+    config: ConnectionConfig,
+    credentials: Credentials,
+    first: query::EndFirst,
+    stopping: Vec<(Arc<Stop>, Option<crate::jobs::Sent>)>,
+) -> Result<Outcome, EngineError> {
+    not_opening(s)?;
+    let allowed_dirs = may_reach(s, &config)?;
+    let driver = driver_for(&s.drivers, config.kind)?;
+    let saved = saved_settings(s, &config);
+    let (env, store) = (s.ssh.clone(), s.secrets.clone());
+    let job = s.spawn_attempt(OPEN, move |stop| async move {
+        let ended = first.run(&stop).await;
+        let creds = if ended.went() { unless_stopped(&stop, fill_from_store(credentials, store, &config, saved)).await } else { None };
+        let config = ConnectionConfig { id: new_id(), ..config };
+        let result = match &creds {
+            Some(creds) => connect_and_load(driver.as_ref(), &config, allowed_dirs.as_deref(), false, &env, creds, &stop).await,
+            None => Err(attempt_cancelled()),
+        };
+        if result.is_ok() && !stop.is_set() {
+            query::stop_and_wait(&stopping).await;
+        }
+        let ask = Asked { keep: None, save: None };
+        let open = move |s: &mut Session| {
+            if result.is_ok() && !stop.is_set() {
+                if let Some(t) = crate::transfers::running_on(s, closing) {
+                    let other = config
+                        .file
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .map_or_else(|| config.database.clone(), |f| f.to_string_lossy().into_owned());
+                    let e = still_stopping(s, closing, t, Then::Open(&other));
+                    if let Ok((opened, _)) = result {
+                        s.jobs.spawn_detached(opened.close());
+                    }
+                    return Err(e);
+                }
+                close_now(s, closing);
+            }
+            apply_open(s, config, creds.unwrap_or_default(), result, ask, &stop)
+        };
+        let apply: Apply = Box::new(move |s: &mut Session| match ended.apply(s)? {
+            Some(ended) => ended.on(open(s)),
+            None => open(s),
+        });
+        apply
+    });
+    s.state.reopening = Some((job, closing));
+    Ok(Outcome::Started(job))
+}
+
 /// A database type that opens a file: its label and its file extensions.
 struct FileType<K> {
     kind: K,
@@ -1424,6 +1489,8 @@ fn apply_open(
         query: None,
         query_database: CurrentDatabase::default(),
         query_run: None,
+        session_moves: 0,
+        session_opened: 0,
         transaction: None,
         tunnel,
         credentials,
@@ -1584,6 +1651,10 @@ fn apply_reconnect(
         return Ok(ignored());
     }
     let (opened, catalog) = unless_cancelled(s, stop, result)?;
+    // The server may be another one now (another major, other TLS): its tools are looked for again.
+    s.state.tools.retain(|(c, _)| *c != id);
+    // A transfer runs on a connection of its own, with its own hold on the tunnel: it runs on.
+    let jobs = jobs_of(s, id, false);
     let Some(c) = s.state.connection_mut(Which::Id(id)) else { return Ok(ignored()) };
     let Opened { conn, tunnel } = opened;
     let unsaved = unsaved_host_key(tunnel.as_ref());
@@ -1608,9 +1679,12 @@ fn apply_reconnect(
         match tab {
             Tab::Table(t) => t.drop_dead_jobs(),
             Tab::Query(q) => q.running = None,
+            // A preview read on the old connection; an import runs on its own side connection,
+            // which the transfer keeps (`State::transfers`).
+            Tab::Import(i) => i.previewing = None,
         }
     }
-    stop_statements(s, old_browse);
+    stop_statements(s, &jobs, old_browse);
     for w in warnings {
         s.ui_requests.push(UiRequest::Notice(w));
     }
@@ -1618,11 +1692,32 @@ fn apply_reconnect(
     Ok(result)
 }
 
+/// The jobs that run for connection `id`: its query run, its tabs' loads, counts, applies, runs
+/// and previews, and with `transfers` its transfers (an import tab's run is one). Read before its
+/// tabs and transfers are let go.
+fn jobs_of(s: &Session, id: ConnectionId, transfers: bool) -> Vec<crate::JobId> {
+    let mut jobs: Vec<crate::JobId> = s.state.connection(Which::Id(id)).and_then(|c| c.query_run.as_ref()).map(|r| r.job).into_iter().collect();
+    for tab in s.state.tabs.iter().filter(|t| t.connection() == Some(id)) {
+        match tab {
+            Tab::Table(t) => jobs.extend([t.structure.loading, t.loading, t.counting, t.applying].into_iter().flatten()),
+            Tab::Query(q) => jobs.extend(q.running),
+            Tab::Import(i) => jobs.extend([i.previewing, i.running.filter(|_| transfers)].into_iter().flatten()),
+        }
+    }
+    if transfers {
+        jobs.extend(s.state.transfers.iter().filter(|t| t.connection == id).map(|t| t.job));
+    }
+    jobs
+}
+
 /// Stops what still runs on connections that are let go, `browse` and the query connection: the
-/// jobs that stop themselves (a query run, page loads and counts) through their `Stop`, and for
-/// the others (an Apply, a catalog load) a cancel request on `browse`.
-fn stop_statements(s: &Session, browse: Arc<dyn Connection>) {
-    s.jobs.stop_all();
+/// jobs of that connection that stop themselves (a query run, page loads and counts, on a close
+/// its transfers) through their `Stop`, never another connection's, and for the others (an Apply,
+/// a catalog load) a cancel request on `browse`.
+fn stop_statements(s: &Session, jobs: &[crate::JobId], browse: Arc<dyn Connection>) {
+    for job in jobs {
+        s.jobs.stop(*job);
+    }
     if s.jobs.unstoppable_running() {
         cancel_statements(s, std::iter::once(browse));
     }
@@ -1657,7 +1752,14 @@ fn cancel(s: &mut Session, _: &Json) -> Result<Outcome, EngineError> {
 /// the connection, is cancelled and the connection is discarded: the session is marked lost, and
 /// the error (code `timeout`) names the reconnect in `data.action`.
 fn refresh(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
-    let (id, turned) = s.browse_in_turn(Which::Id(needed_connection(s, params)?))?;
+    let id = needed_connection(s, params)?;
+    refresh_then(s, id, |_| {}).map(Outcome::Started)
+}
+
+/// [`refresh`] of connection `id`: once the catalog read is in place, `then` runs on the session
+/// (not when the read fails or the connection changed meanwhile).
+pub(crate) fn refresh_then(s: &mut Session, id: ConnectionId, then: impl FnOnce(&mut Session) + Send + 'static) -> Result<crate::JobId, EngineError> {
+    let (id, turned) = s.browse_in_turn(Which::Id(id))?;
     let job = s.spawn_job(REFRESH, async move {
         let result = load_catalog_in_turn(&turned, CATALOG_TIMEOUT).await;
         let conn: Arc<dyn Connection> = turned;
@@ -1680,58 +1782,124 @@ fn refresh(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
             if let Some(c) = s.state.connection_mut(Which::Id(id)) {
                 c.catalog = Arc::new(catalog);
             }
+            then(s);
             Ok(json!({ "tables": tables, "connection": id }))
         });
         apply
     });
-    Ok(Outcome::Started(job))
+    Ok(job)
 }
 
 /// `{connection?, force?, end?}` → `{closed, connection}` (`closed` being the saved connection's
-/// id): back to the connection screen. Unless `force` or `end`, it asks first:
-/// - when its query session has a transaction, open, failed or unknown: `Needs::EndTransaction`
-///   ([`query::end_question`]), which comes before the question below and carries its sentence in
-///   `lost`;
-/// - when its query tabs have text or its table tabs staged edits: `Needs::Confirm`, `what` being
-///   `queryText`, or `stagedEdits` when only edits would be lost.
+/// id): back to the connection screen. Unless `force` or `end`, it asks first
+/// ([`close_question`]).
 ///
 /// With `end` (`"commit"` or `"rollback"`) it is a job that ends the transaction first, and closes
-/// unless that fails ([`query::end_then_close`]). Its tabs close, which is every tab; statements
-/// still running are cancelled through their connections' cancellers (an Apply then rolls back,
-/// and a query run stops), and the connections are let go (they close once the jobs using them
-/// end; those jobs' results are dropped). The saved and recent lists are read again from the file,
-/// which another dbee may have changed meanwhile.
+/// unless that fails ([`query::end_then_close`]). With a transfer running on the connection, the
+/// close (with `force` too) is a job that ends the transaction first when `end` is given, then
+/// stops the transfers and waits for them ([`query::end_stop_then_close`]); one that has not ended
+/// by then leaves the connection open (`transferStillStopping`). Its tabs close, which is every
+/// tab; statements still running are cancelled through their connections' cancellers (an Apply
+/// then rolls back, and a query run stops), and the connections are let go (they close once the
+/// jobs using them end; those jobs' results are dropped). The saved and recent lists are read
+/// again from the file, which another dbee may have changed meanwhile.
 fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     let force = p::bool_or(params, "force", false)?;
     let end = End::param(params)?;
     let id = needed_connection(s, params)?;
     let c = s.state.connection(Which::Id(id)).ok_or_else(|| disabled(NOT_CONNECTED))?;
+    if !force && end.is_none() {
+        close_question(s, id, &format!("Disconnect from {}?", c.config.display_name()), DISCONNECTING)?;
+    }
+    let transfers = transfers_of(s, id);
+    if !transfers.is_empty() {
+        return query::end_stop_then_close(s, id, end, CLOSE, transfers, move |s| {
+            if let Some(t) = crate::transfers::running_on(s, id) {
+                return Err(still_stopping(s, id, t, Then::Close));
+            }
+            close_now(s, id).ok_or_else(|| disabled(NOT_CONNECTED))
+        });
+    }
     if let Some(end) = end {
         return query::end_then_close(s, Some(id), end, CLOSE, move |s| close_now(s, id));
-    }
-    if !force {
-        let name = c.config.display_name();
-        let question = format!("Disconnect from {name}?");
-        let lost = lost(s, id);
-        if let Some(t) = c.transaction() {
-            return Err(query::end_question(s, id, t.state, EndAbout::Connection, name, &question, lost.map(|(_, l)| l)));
-        }
-        if let Some((what, lost)) = lost {
-            return Err(EngineError::Needs { need: Need::Confirm { what: what.into() }, message: format!("{question} {lost}") });
-        }
     }
     close_now(s, id).map(Outcome::Done).ok_or_else(|| disabled(NOT_CONNECTED))
 }
 
+/// The transfers running on connection `id`, as a close stops them and waits for them: each one's
+/// stop and the [`crate::jobs::Sent`] of its result.
+pub(crate) fn transfers_of(s: &Session, id: ConnectionId) -> Vec<(Arc<Stop>, Option<crate::jobs::Sent>)> {
+    s.state.transfers.iter().filter(|t| t.connection == id).map(|t| (Arc::clone(&t.stop), s.jobs.sent(t.job))).collect()
+}
+
+/// What waited for a transfer to stop: an answered close, or an OPEN of database (or file) named.
+enum Then<'a> {
+    Close,
+    Open(&'a str),
+}
+
+/// `transferStillStopping {connection, job, file?}`: transfer `t` of connection `id` had not ended
+/// within the wait of an answered close or OPEN, so the connection stays open.
+fn still_stopping(s: &Session, id: ConnectionId, t: &crate::transfers::Transfer, then: Then<'_>) -> EngineError {
+    let name = s.state.connection(Which::Id(id)).map(|c| c.config.display_name()).unwrap_or_default();
+    let file = t.file.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned());
+    let what = match (t.kind.id(), &file) {
+        ("export", Some(f)) => format!("An export to {f}"),
+        ("import", Some(f)) => format!("An import from {f}"),
+        ("databaseExport", _) => "A database export".to_owned(),
+        ("databaseImport", _) => "A database import".to_owned(),
+        ("import", None) => "An import".to_owned(),
+        _ => "An export".to_owned(),
+    };
+    EngineError::Db {
+        code: "transferStillStopping",
+        message: match then {
+            Then::Close => format!("{what} is still stopping, so dbee stayed connected to {name}: disconnect again once it has stopped."),
+            Then::Open(other) => {
+                format!("{what} is still stopping, so dbee did not open {other} and stayed connected to {name}: open it again once it has stopped.")
+            }
+        },
+        data: json!({ "connection": id, "job": t.job, "file": t.file }),
+    }
+}
+
+/// What `connection.close`'s question says stops a running transfer: `Disconnecting stops it, …`.
+pub const DISCONNECTING: &str = "Disconnecting";
+
+/// The `what` of the `Needs::Confirm` of a close that would stop a running transfer.
+pub const TRANSFER_RUNNING: &str = "transferRunning";
+
+/// What closing connection `id` asks first, its sentence opening with `question` (`Disconnect from
+/// Shop?`) and `doing` saying what stops a running transfer ([`DISCONNECTING`]);
+/// `connection.close` and `connection.openDatabase` ask it unless `force` or `end`, and stop
+/// nothing before the answer:
+/// - when its query session has a transaction, open, failed or unknown: `Needs::EndTransaction`
+///   ([`query::end_question`]), which comes before the question below and carries its sentence in
+///   `lost`;
+/// - when a transfer runs on it, its query tabs have text or its table tabs staged edits:
+///   `Needs::Confirm`, `what` being `transferRunning` when a transfer runs, else `queryText`, or
+///   `stagedEdits` when only edits would be lost.
+pub(crate) fn close_question(s: &Session, id: ConnectionId, question: &str, doing: &str) -> Result<(), EngineError> {
+    let Some(c) = s.state.connection(Which::Id(id)) else { return Ok(()) };
+    let lost = lost(s, id, doing);
+    if let Some(t) = c.transaction() {
+        return Err(query::end_question(s, id, t.state, EndAbout::Connection, c.config.display_name(), question, lost.map(|(_, l)| l)));
+    }
+    match lost {
+        Some((what, lost)) => Err(EngineError::Needs { need: Need::Confirm { what: what.into() }, message: format!("{question} {lost}") }),
+        None => Ok(()),
+    }
+}
+
 /// What closing connection `id` loses: the `what` of its `Needs::Confirm`, and the sentence its
-/// question says it in after asking ("The text of 1 query tab will be lost.").
-fn lost(s: &Session, id: ConnectionId) -> Option<(&'static str, String)> {
+/// question says it in after asking: a running transfer first ([`transfer_sentence`]), then the
+/// text and the edits ("The text of 1 query tab will be lost.").
+fn lost(s: &Session, id: ConnectionId, doing: &str) -> Option<(&'static str, String)> {
     let its = || s.state.tabs.iter().filter(|t| t.connection() == Some(id));
     let with_text = its().filter(|t| matches!(t, Tab::Query(q) if !q.text.trim().is_empty())).count();
     let with_edits = its().filter(|t| matches!(t, Tab::Table(t) if t.has_staged_edits())).count();
-    if with_text == 0 && with_edits == 0 {
-        return None;
-    }
+    let transfer = crate::transfers::running_on(s, id);
+    let mut said: Vec<String> = transfer.map(|t| transfer_sentence(t, doing)).into_iter().collect();
     let tabs = |n: usize, what: &str| if n == 1 { format!("1 {what} tab") } else { format!("{n} {what} tabs") };
     let mut lost = Vec::new();
     if with_text > 0 {
@@ -1740,13 +1908,61 @@ fn lost(s: &Session, id: ConnectionId) -> Option<(&'static str, String)> {
     if with_edits > 0 {
         lost.push(format!("staged changes of {}", tabs(with_edits, "table")));
     }
-    let what = if with_text > 0 { "queryText" } else { "stagedEdits" };
-    Some((what, format!("The {} will be lost.", lost.join(" and the "))))
+    if !lost.is_empty() {
+        said.push(format!("The {} will be lost.", lost.join(" and the ")));
+    }
+    if said.is_empty() {
+        return None;
+    }
+    let what = if transfer.is_some() {
+        TRANSFER_RUNNING
+    } else if with_text > 0 {
+        "queryText"
+    } else {
+        "stagedEdits"
+    };
+    Some((what, said.join(" ")))
+}
+
+/// Running transfer `t` and what stopping it leaves, `doing` saying what stops it: `An export to
+/// orders.csv is still running. Disconnecting stops it, and no file is left.` Several tables are
+/// written a file each, each whole: `… stops it: the files already written stay, and the one being
+/// written is removed.`
+pub(crate) fn transfer_sentence(t: &crate::transfers::Transfer, doing: &str) -> String {
+    use crate::transfers::{TransferFrom, TransferKind};
+    let file = t.file.as_deref().map(|f| f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into_owned()));
+    let named = |n: &str| Some(n.trim().to_owned()).filter(|n| !n.is_empty());
+    let (schema, database) = match &t.from {
+        TransferFrom::Schema(schema) => (named(schema), None),
+        TransferFrom::Database(database) => (None, database.as_deref().and_then(named)),
+        TransferFrom::Tab(_) | TransferFrom::Table(_) => (None, None),
+    };
+    let running = match (t.kind, file, schema, database) {
+        (TransferKind::Export, Some(f), ..) => format!("An export to {f}"),
+        (TransferKind::Export, None, Some(s), _) => {
+            return format!(
+                "An export of {s}'s tables is still running. {doing} stops it: the files already written stay, and the one being written is removed."
+            );
+        }
+        (TransferKind::DatabaseExport, _, _, Some(d)) => format!("Exporting {d}"),
+        (TransferKind::DatabaseExport, Some(f), ..) => format!("An export to {f}"),
+        (TransferKind::Export | TransferKind::DatabaseExport, ..) => "An export".to_owned(),
+        (TransferKind::Import, Some(f), ..) => format!("An import from {f}"),
+        (TransferKind::DatabaseImport, _, _, Some(d)) => format!("Importing into {d}"),
+        (TransferKind::Import | TransferKind::DatabaseImport, ..) => "An import".to_owned(),
+    };
+    let leaves = match t.kind {
+        TransferKind::Export | TransferKind::DatabaseExport => "no file is left",
+        TransferKind::Import => "nothing is written",
+        TransferKind::DatabaseImport => "nothing is changed",
+    };
+    format!("{running} is still running. {doing} stops it, and {leaves}.")
 }
 
 /// Closes connection `id` when it is still open (see [`close`]): `{closed, connection}`.
 fn close_now(s: &mut Session, id: ConnectionId) -> Option<Json> {
     let at = s.state.connections.iter().position(|c| c.id == id)?;
+    let jobs = jobs_of(s, id, true);
     let c = s.state.connections.remove(at);
     if s.state.connections.is_empty() {
         s.state.screen = Screen::Connections;
@@ -1756,10 +1972,12 @@ fn close_now(s: &mut Session, id: ConnectionId) -> Option<Json> {
         s.state.store_warning = Some(warning);
     }
     s.state.tabs.retain(|t| t.connection() != Some(id));
+    crate::transfers::connection_closed(s, id);
+    s.state.tools.retain(|(c, _)| *c != id);
     if s.state.active.is_none_or(|a| s.state.tab(a).is_none()) {
         s.state.active = s.state.tabs.last().map(Tab::id);
     }
-    stop_statements(s, c.browse);
+    stop_statements(s, &jobs, c.browse);
     Some(json!({ "closed": c.config.id, "connection": id }))
 }
 

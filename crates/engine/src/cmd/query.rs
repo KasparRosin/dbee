@@ -109,22 +109,20 @@
 //! never SQL text.
 
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use dbee_config::ConnectionConfig;
 use dbee_core::ResultSet;
-use dbee_driver::{Connection, DbError, Driver, Limits, Purpose, QUERY_LIMITS, Target, TlsState, TransactionState};
+use dbee_driver::{Connection, DbError, Limits, Purpose, QUERY_LIMITS, TransactionState};
 use dbee_sql::filter::SortDir;
 use dbee_sql::{Dialect, lexer};
-use dbee_ssh::Tunnel;
 use serde_json::json;
 
-use super::connection::{db_error, driver_for};
+use super::connection::db_error;
 use super::{CommandSpec, NO_QUERY_TAB, NOT_CONNECTED, active_query, bad, disabled, ignored, needs_db, p};
 use crate::jobs::{self, Sent, Stop};
 use crate::state::{Connected, CurrentDatabase, QueryError, QueryRun, QueryTab, ResultSort, Selection, StatementOutcome, Transaction};
+use crate::transfers::side::{SideConnect, SideError};
 use crate::turns::InTurn;
 use crate::{Apply, ConnectionId, EndAbout, EngineError, JobId, Json, Need, Outcome, Running, Session, Tab, TabId, Which};
 
@@ -333,15 +331,7 @@ enum Via {
     /// The session's query connection.
     Open(Arc<dyn Connection>),
     /// None yet: the job opens one as the browse connection was opened.
-    Connect {
-        driver: Arc<dyn Driver>,
-        config: Box<ConnectionConfig>,
-        password: Option<String>,
-        tunnel: Option<Arc<Tunnel>>,
-        allowed_dirs: Option<Vec<PathBuf>>,
-        /// What protects the browse connection's link: the query connection may have no less.
-        browse_tls: Option<TlsState>,
-    },
+    Connect(SideConnect),
 }
 
 /// Why a run stopped early: at statement `statement` (0-based), with the byte offset in the tab
@@ -368,6 +358,10 @@ struct Ran {
     /// Whether the connection's session is in a transaction after the run, as the driver says;
     /// `None` when no connection was reached.
     transaction: Option<TransactionState>,
+    /// How many of the statements sent may have changed the session
+    /// ([`dbee_sql::rerun::changes_session`]): each outcome's `session` counts those up to and with
+    /// it, which applying the run adds to [`Connected::session_moves`].
+    moved: u64,
 }
 
 /// The byte offset in `text` of 1-based character `chars` of the statement at `range`, as the
@@ -404,6 +398,7 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
         current: setup.current.clone(),
         past_use: false,
         transaction: None,
+        moved: 0,
     };
     let stopped = |statement| Some(Failure { statement, error: DbError::Cancelled, position: None, ms: None });
     if stop.is_set() {
@@ -412,37 +407,23 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
     }
     let (conn, opened) = match via {
         Via::Open(conn) => (conn, false),
-        Via::Connect { driver, config, password, tunnel, allowed_dirs, browse_tls } => {
-            let target = Target {
-                config: &config,
-                password: password.as_deref(),
-                tunnel,
-                purpose: Purpose::Query,
-                create_file: false,
-                allowed_dirs: allowed_dirs.as_deref(),
-            };
-            // A connect that is stopped is dropped: nothing ran on it yet.
-            tokio::select! {
-                connected = driver.connect(target) => match connected {
-                    // The same settings gave the browse connection more: someone on the network
-                    // took TLS away. The connection closes as it is dropped, unused.
-                    Ok(conn) if conn.info().tls < browse_tls => {
-                        log::info!("the query connection has less TLS than the browse connection; nothing was sent");
-                        ran.failure = Some(Failure { statement: 0, error: DbError::Other(QUERY_TLS_LOST.into()), position: None, ms: None });
-                        return ran;
-                    }
-                    Ok(conn) => (conn, true),
-                    Err(error) => {
-                        ran.failure = Some(Failure { statement: 0, error, position: None, ms: None });
-                        return ran;
-                    }
-                },
-                () = stop.stopped() => {
-                    ran.failure = stopped(0);
-                    return ran;
-                }
+        Via::Connect(side) => match side.open(Purpose::Query, &stop).await {
+            Ok(conn) => (conn, true),
+            Err(SideError::Stopped) => {
+                ran.failure = stopped(0);
+                return ran;
             }
-        }
+            // The same settings gave the browse connection more: someone on the network took TLS
+            // away. Nothing was sent.
+            Err(SideError::TlsLost) => {
+                ran.failure = Some(Failure { statement: 0, error: DbError::Other(QUERY_TLS_LOST.into()), position: None, ms: None });
+                return ran;
+            }
+            Err(SideError::Failed(error)) => {
+                ran.failure = Some(Failure { statement: 0, error, position: None, ms: None });
+                return ran;
+            }
+        },
     };
     let moves = setup.dialect.has_use_database();
     if stop.is_set() {
@@ -482,13 +463,20 @@ async fn run_statements(via: Via, text: String, ranges: Vec<Range<usize>>, setup
             }
             let limits = Limits { max_rows: if left == 0 { 0 } else { RUN_LIMITS.max_rows }, max_bytes: left };
             let sent = Instant::now();
-            let ran_one = run_one(conn.as_ref(), sql, limits, &stop).await;
+            let ran_one = jobs::stoppable(conn.canceller(), conn.run_holding_literals(sql, limits), &stop).await;
             let ms = ms_since(sent);
+            if dbee_sql::rerun::changes_session(setup.dialect, sql) {
+                ran.moved = ran.moved.saturating_add(1);
+            }
             match ran_one {
-                Ok(result) => {
+                Ok((result, literals)) => {
                     ran.current = ran.current.after(&result.database_after, moves);
-                    left = left.saturating_sub(dbee_driver::result_cost(&result));
-                    ran.outcomes.push(StatementOutcome::new(range, Arc::new(result), ms));
+                    left = left.saturating_sub(dbee_driver::result_cost(&result)).saturating_sub(literals.as_ref().map_or(0, |l| l.cost()));
+                    let mut outcome = StatementOutcome::new(range, Arc::new(result), ms).with_statement(sql);
+                    outcome.literals = literals.map(Arc::new);
+                    outcome.session = ran.moved;
+                    outcome.ran_in = Some(ran.current.clone());
+                    ran.outcomes.push(outcome);
                 }
                 Err(error) => {
                     ran.current = ran.current.after_failure(&error, moves);
@@ -522,9 +510,10 @@ async fn run_one(conn: &dyn Connection, sql: &str, limits: Limits, stop: &Stop) 
 // ---- applying a run --------------------------------------------------------------------------
 
 /// The result as `query.run`, `query.showResult` and `inspect()` show it: `{statement, start,
-/// end, columns, rows, rowsSeen, complete, rowsAffected, ms, sort}`, `rows` being the rows kept,
-/// `ms` how long the statement took and `sort` the column its rows are sorted by in memory
-/// ([`sort_json`]), null as received.
+/// end, columns, rows, rowsSeen, complete, rowsAffected, ms, sort, run}`, `rows` being the rows
+/// kept, `ms` how long the statement took, `sort` the column its rows are sorted by in memory
+/// ([`sort_json`]), null as received, and `run` the number of the tab's run that made it
+/// ([`StatementOutcome::run`]), which `query.export` takes to refuse a later run's result.
 fn outcome_json(statement: usize, o: &StatementOutcome) -> Json {
     let r = &o.result;
     json!({
@@ -538,6 +527,7 @@ fn outcome_json(statement: usize, o: &StatementOutcome) -> Json {
         "rowsAffected": r.rows_affected,
         "ms": o.ms,
         "sort": sort_json(o),
+        "run": o.run,
     })
 }
 
@@ -651,21 +641,32 @@ fn apply_run(s: &mut Session, tab: TabId, id: ConnectionId, generation: &Weak<In
     if me.is_some() && c.query_run.as_ref().map(|run| run.job) == me {
         c.query_run = None;
     }
-    let Ran { conn, outcomes, failure, current, past_use, transaction } = ran;
+    let Ran { conn, mut outcomes, failure, current, past_use, transaction, moved } = ran;
     match &conn {
         // Opened by the job: it becomes the session's query connection, with a new session. Without
         // the tab, a lost one is dropped: no open tab ever ran on it.
         Some((used, true)) if c.query.is_none() && (for_tab || !used.is_closed()) => {
             c.query = Some(Arc::clone(used));
             c.transaction = None;
+            c.session_moves = c.session_moves.saturating_add(1);
+            c.session_opened = c.session_moves;
         }
         Some((used, false)) if !c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used)) => return Ok(ignored()),
         _ => {}
+    }
+    // Results of a session that is not the query session's are never run again.
+    let base = match &conn {
+        Some((used, _)) if c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used)) => c.session_moves,
+        _ => u64::MAX,
+    };
+    for o in &mut outcomes {
+        o.session = o.session.saturating_add(base);
     }
     if let Some((used, _)) = &conn
         && c.query.as_ref().is_some_and(|q| Arc::ptr_eq(q, used))
     {
         c.query_database = current.clone();
+        c.session_moves = c.session_moves.saturating_add(moved);
         if let Some(state) = transaction {
             c.transaction = Transaction::after(c.transaction, state, tab_open.then_some(tab));
         }
@@ -683,6 +684,10 @@ fn apply_run(s: &mut Session, tab: TabId, id: ConnectionId, generation: &Weak<In
         q.database = current.database;
     }
     q.running = None;
+    q.runs = q.runs.saturating_add(1);
+    for o in &mut outcomes {
+        o.run = q.runs;
+    }
     q.results = outcomes;
     q.shown = q.results.len().saturating_sub(1);
     q.selection = fitting(q.selection, q.shown_result().map(|o| o.result.as_ref()));
@@ -752,18 +757,11 @@ fn run(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         }
         return Err(run_error(e, &f));
     }
-    let via = match &c.query {
-        Some(conn) => Via::Open(Arc::clone(conn)),
-        None => Via::Connect {
-            driver: driver_for(&s.drivers, c.config.kind)?,
-            config: Box::new(c.config.clone()),
-            password: c.credentials.password.clone(),
-            tunnel: c.tunnel.clone(),
-            allowed_dirs: s.allowed_dirs.clone(),
-            browse_tls: c.info.tls,
-        },
-    };
     let generation = Arc::downgrade(&c.browse);
+    let via = match c.query.clone() {
+        Some(conn) => Via::Open(conn),
+        None => Via::Connect(SideConnect::of(s, id)?),
+    };
     let stop = Arc::new(Stop::default());
     let job_stop = Arc::clone(&stop);
     let job = s.spawn_stoppable_job(RUN, Arc::clone(&stop), async move {
@@ -827,7 +825,7 @@ fn query_tab(s: &Session, params: &Json) -> Result<TabId, EngineError> {
     match p::opt_tab_id(params, "tab")? {
         Some(id) => match s.state.tab(id) {
             Some(Tab::Query(q)) => Ok(q.id),
-            Some(Tab::Table(_)) => Err(bad(format!("tab {} is not a query tab", id.0))),
+            Some(Tab::Table(_) | Tab::Import(_)) => Err(bad(format!("tab {} is not a query tab", id.0))),
             None => Err(bad(format!("no tab {} is open", id.0))),
         },
         None => match s.state.active_tab() {
@@ -1057,6 +1055,167 @@ fn commit_lost() -> EngineError {
     EngineError::Db { code: DbError::ConnectionLost.code(), message: COMMIT_SESSION_LOST.into(), data: json!({}) }
 }
 
+/// How long a close (or an OPEN) waits for the transfers it stopped to end.
+pub(crate) const TRANSFER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`end_then_close`] for a close of connection `id` that also stops its transfers: a job that
+/// ends the transaction first when `end` is given (a COMMIT that fails ends the job there: no
+/// transfer is stopped, nothing else changes), then stops `transfers` and waits for them
+/// ([`stop_and_wait`]), whose results the session applies before this job's; then `close` runs.
+/// Its result is `close`'s, with `ended` and `note?` as [`end_then_close`]'s when `end` was given;
+/// so is the data of its failure (`transferStillStopping`), as the transaction ended all the same.
+pub(crate) fn end_stop_then_close(
+    s: &mut Session,
+    id: ConnectionId,
+    end: Option<End>,
+    label: &'static str,
+    transfers: Vec<(Arc<Stop>, Option<Sent>)>,
+    close: impl FnOnce(&mut Session) -> Result<Json, EngineError> + Send + 'static,
+) -> Result<Outcome, EngineError> {
+    let first = end_first(s, id, end)?;
+    let sends = first.sends();
+    let stop = Arc::new(Stop::default());
+    let job_stop = Arc::clone(&stop);
+    let job = s.spawn_stoppable_job(label, Arc::clone(&stop), async move {
+        let ended = first.run(&job_stop).await;
+        if ended.went() {
+            stop_and_wait(&transfers).await;
+        }
+        let apply: Apply = Box::new(move |s: &mut Session| {
+            let Some(said) = ended.apply(s)? else { return Ok(ignored()) };
+            said.on(close(s))
+        });
+        apply
+    });
+    if let Some(c) = sends.and_then(|id| s.state.connection_mut(Which::Id(id))) {
+        c.query_run = Some(QueryRun { job, stop });
+    }
+    Ok(Outcome::Started(job))
+}
+
+/// Stops `transfers` (each one's stop and the [`Sent`] of its result) and waits up to
+/// [`TRANSFER_STOP_WAIT`] for their results.
+pub(crate) async fn stop_and_wait(transfers: &[(Arc<Stop>, Option<Sent>)]) {
+    for (stop, _) in transfers {
+        stop.stop();
+    }
+    let all = async {
+        for sent in transfers.iter().filter_map(|(_, sent)| sent.as_ref()) {
+            sent.wait().await;
+        }
+    };
+    let _ = tokio::time::timeout(TRANSFER_STOP_WAIT, all).await;
+}
+
+/// The transaction a job ends before it closes or opens ([`end_first`]): `end` as asked, or
+/// nothing to end.
+pub(crate) struct EndFirst {
+    end: Option<End>,
+    ending: Ending,
+}
+
+/// The [`EndFirst`] of connection `id` for `end` (none: nothing is ended). Query runs going on the
+/// connection are inside the transaction: a commit is refused ([`ONLY_ROLLBACK`]), and a rollback
+/// stops them first and waits for their results; another commit or rollback going is `Busy`.
+pub(crate) fn end_first(s: &mut Session, id: ConnectionId, end: Option<End>) -> Result<EndFirst, EngineError> {
+    let mut after = Vec::new();
+    if end.is_some() {
+        let runs = runs_going(s, id);
+        if let Some(why) = busy(s, id)
+            && !s.state.connection(Which::Id(id)).and_then(|c| c.query_run.as_ref()).is_some_and(|run| runs.iter().any(|(job, _)| *job == run.job))
+        {
+            return Err(EngineError::Busy(why));
+        }
+        if !runs.is_empty() && end == Some(End::Commit) {
+            return Err(bad(ONLY_ROLLBACK));
+        }
+        for (job, _) in &runs {
+            s.jobs.stop(*job);
+            after.extend(s.jobs.sent(*job));
+        }
+    }
+    let ending = match (end, s.state.connection(Which::Id(id))) {
+        (Some(_), Some(c)) => ending(c, after),
+        _ => Ending::Nothing(NO_TRANSACTION),
+    };
+    Ok(EndFirst { end, ending })
+}
+
+impl EndFirst {
+    /// The connection whose query session it sends on, when it does: its job counts as that
+    /// connection's run.
+    pub(crate) fn sends(&self) -> Option<ConnectionId> {
+        match &self.ending {
+            Ending::Send { at, .. } => Some(at.id),
+            Ending::Nothing(_) | Ending::Lost { .. } => None,
+        }
+    }
+
+    /// The job's part.
+    pub(crate) async fn run(self, stop: &Stop) -> EndedFirst {
+        let ran = run_end(self.ending, self.end.unwrap_or(End::Rollback), stop).await;
+        EndedFirst { end: self.end, ran }
+    }
+}
+
+/// An [`EndFirst`] its job has run.
+pub(crate) struct EndedFirst {
+    end: Option<End>,
+    ran: EndRan,
+}
+
+impl EndedFirst {
+    /// Whether the transaction ended as asked (or there was none to end): what the job does next
+    /// goes ahead only then.
+    pub(crate) fn went(&self) -> bool {
+        match &self.ran {
+            EndRan::Nothing(_) => true,
+            EndRan::Sent { sent, .. } => sent.is_ok(),
+            EndRan::Lost { .. } => self.end != Some(End::Commit),
+        }
+    }
+
+    /// Applies it to the session ([`apply_end`]): its failure is the end's error; `None` when the
+    /// connection was closed or replaced meanwhile.
+    pub(crate) fn apply(self, s: &mut Session) -> Result<Option<Ended>, EngineError> {
+        let done = apply_end(s, self.end.unwrap_or(End::Rollback), self.ran)?;
+        Ok(done.map(|done| Ended { end: self.end, note: done.note }))
+    }
+}
+
+/// How a transaction a job ended first went, as its result says it.
+pub(crate) struct Ended {
+    end: Option<End>,
+    note: Option<&'static str>,
+}
+
+impl Ended {
+    /// `result` with `ended` (`"commit"` or `"rollback"`) and `note?` as [`end_then_close`]'s, in
+    /// its value or in the data of its `Db` failure: the transaction ended all the same. As it is
+    /// when no `end` was asked.
+    pub(crate) fn on(&self, result: Result<Json, EngineError>) -> Result<Json, EngineError> {
+        let said = |v: &mut Json| {
+            if let (Some(end), Some(m)) = (self.end, v.as_object_mut()) {
+                m.insert("ended".into(), json!(end.name()));
+                if let Some(note) = self.note {
+                    m.insert("note".into(), json!(note));
+                }
+            }
+        };
+        match result {
+            Ok(mut value) => {
+                said(&mut value);
+                Ok(value)
+            }
+            Err(EngineError::Db { code, message, mut data }) => {
+                said(&mut data);
+                Err(EngineError::Db { code, message, data })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Starts the job that ends the query session's transaction as `ending` says, labelled `label`;
 /// `then` makes the job's result of what it did, on the caller's thread. A job that sends counts
 /// as the connection's run.
@@ -1163,6 +1322,8 @@ fn apply_end(s: &mut Session, end: End, ran: EndRan) -> Result<Option<EndDone>, 
         return Ok(None);
     }
     c.transaction = Transaction::after(c.transaction, state, None);
+    // A rollback takes back the session's `SET`s made in the transaction.
+    c.session_moves = c.session_moves.saturating_add(1);
     let transaction = c.transaction().map_or(Json::Null, |t| t.summary());
     if let Err(error) = sent {
         return Err(s.db_failed(at.id, &conn, &error));
@@ -1239,13 +1400,14 @@ fn sort_result(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 mod tests {
     use std::time::Duration;
 
-    use dbee_config::{SshAuth, SshConfig};
+    use dbee_config::{ConnectionConfig, SshAuth, SshConfig};
     use dbee_sql::Dialect;
     use dbee_ssh::{AgentSource, SshEnv};
 
     use super::*;
     use crate::SessionOptions;
     use crate::cmd::LOST;
+    use crate::cmd::connection::driver_for;
 
     #[test]
     fn server_positions_become_byte_offsets() {
@@ -1456,14 +1618,7 @@ mod tests {
                 ..ConnectionConfig::default()
             };
             let driver = driver_for(&dbee_drivers::all(), config.kind).unwrap();
-            let via = || Via::Connect {
-                driver: Arc::clone(&driver),
-                config: Box::new(config.clone()),
-                password: Some(db.password.clone()),
-                tunnel: None,
-                allowed_dirs: None,
-                browse_tls: None,
-            };
+            let via = || Via::Connect(SideConnect::new(Arc::clone(&driver), config.clone(), Some(db.password.clone())));
             let text = "select repeat('x', 60) as a; select repeat('y', 600) as b; select 'z' as c".to_owned();
             let ranges = lexer::statements(dialect, &text);
             let kept = |ran: &Ran| ran.outcomes.iter().map(|o| (o.result.rows.len(), o.result.rows_seen, o.result.complete)).collect::<Vec<_>>();

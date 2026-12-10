@@ -35,6 +35,7 @@ async fn on_each(setup: impl Fn(&MySqlConnection) -> Vec<String>, tables: &[&str
     for s in db.servers_of(&[Kind::MySql, Kind::MariaDb]) {
         let conn = open(s, db).await;
         let d = unique("st");
+        let _drop = dbee_testkit::DropAtEnd::new(s, [format!("DATABASE IF EXISTS `{d}`")]);
         let mut created = conn.run(&format!("CREATE DATABASE `{d}`"), QUERY_LIMITS).await.map(|_| ()).map_err(|e| e.to_string());
         for sql in setup(&conn) {
             if created.is_ok() {

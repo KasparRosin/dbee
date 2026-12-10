@@ -84,8 +84,8 @@ impl Sent {
 
 /// How long a stopped statement's first cancel request has to stop it before the request is sent
 /// again, and then how often it is sent while the statement has not ended.
-const CANCEL_AGAIN_AFTER: Duration = Duration::from_secs(1);
-const CANCEL_AGAIN_EVERY: Duration = Duration::from_secs(2);
+pub(crate) const CANCEL_AGAIN_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const CANCEL_AGAIN_EVERY: Duration = Duration::from_secs(2);
 
 /// Runs `statement`, a statement on the connection `cancel` stops, to its end. Once `stop` is set
 /// the cancel request goes out, and again after [`CANCEL_AGAIN_AFTER`], then every
@@ -245,6 +245,11 @@ impl Jobs {
         })
     }
 
+    /// The id the next job spawned takes.
+    pub fn next_id(&self) -> JobId {
+        JobId(self.last.saturating_add(1))
+    }
+
     pub fn spawn(&mut self, label: &'static str, fut: impl Future<Output = Apply> + Send + 'static) -> JobId {
         self.last = self.last.saturating_add(1);
         let job = JobId(self.last);
@@ -310,13 +315,6 @@ impl Jobs {
             }
         }
         (stopped, stopping)
-    }
-
-    /// Stops every running job that can be stopped, except the connection attempts.
-    pub fn stop_all(&self) {
-        for stop in self.stops.values() {
-            stop.stop();
-        }
     }
 
     /// A job runs that cannot be stopped through [`Jobs::stop`] (an Apply, a catalog load).

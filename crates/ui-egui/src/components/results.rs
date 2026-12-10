@@ -18,6 +18,7 @@ use super::button::{BarButton, BoxButton, TextButton};
 use super::icon::Icon;
 use super::status::{Piece, piece, timer};
 use super::tab::{Placed, list_button, row};
+pub use super::table_bars::Cell;
 use super::tooltip::Hint;
 use super::{Look, focus, painter};
 use crate::theme::size::{
@@ -29,9 +30,6 @@ use crate::tree::thousands;
 
 /// What the result bar's list button is read out as.
 const ALL_RESULTS: &str = "All results";
-
-/// Why EXPORT is off, on its hover.
-pub const EXPORT_LATER: &str = "Export this result: not now, export comes in a later version of dbee.";
 
 /// A bar `ui`'s width wide, [`BAR_H`] tall: `card`, with its line along the bottom. Returns the
 /// bar's response and the room above the line.
@@ -283,7 +281,7 @@ pub struct ResultBar<'a> {
     /// A run's cap cut the result: the rows kept and the rows the server sent. Its words take the
     /// place of the rows' when the run is done.
     pub first_of: Option<(u64, u64)>,
-    /// EXPORT shows (off until M4, its hover says why).
+    /// EXPORT shows ([`ResultBar::show_with`] says in which state; the caller says why it is off).
     pub export: bool,
     /// The value panel's toggle, on while the panel shows; `None` draws no Value cell, and the
     /// facts end 12 before EXPORT's divider, or the bar's end.
@@ -295,8 +293,8 @@ pub struct ResultBar<'a> {
 }
 
 /// Which of the result bar's parts show, short of room. They give way in this order (the first
-/// first): EXPORT's word (its icon stays), EXPORT (off until a later version, so nothing that
-/// works goes), the facts' time, then the facts' words are cut with "…". The tabs scroll behind
+/// first): EXPORT's word (its icon stays; running, the spinner and its fill alone), EXPORT (the
+/// File menu's twin, Query ▸ Export Result…, stays), the facts' time, then the facts' words are cut with "…". The tabs scroll behind
 /// the ⌄ list as soon as they don't all fit, every result still listed; the toggle never goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResultFit {
@@ -430,6 +428,13 @@ impl ResultBar<'_> {
     /// as the workspace's tabs do (`row`), and the list button stands right after them and right
     /// before the facts, listing every result. Nothing is drawn past the bar.
     pub fn show(self, ui: &mut Ui) -> ResultShown {
+        self.show_with(ui, Cell::Off)
+    }
+
+    /// [`ResultBar::show`], with EXPORT as `export_cell` says: off, ready, or running
+    /// the tab's export (the spinner and CANCEL, its ground filled to the share; icon-only in a
+    /// narrow bar, the spinner and the fill alone).
+    pub fn show_with(self, ui: &mut Ui, export_cell: Cell) -> ResultShown {
         let t = tokens(ui.ctx());
         let (bar, cell) = bar_ground(ui);
         let id = bar.id;
@@ -515,7 +520,11 @@ impl ResultBar<'_> {
             (Some(r), Some(hover)) => Some(r.hint(hover)),
             (time, _) => time,
         };
-        let export = export.zip(export_rect).map(|(b, rect)| ui.add_enabled_ui(false, |ui| ui.put(rect, b)).inner.hint_disabled(EXPORT_LATER));
+        let export = export.zip(export_rect).map(|(b, rect)| match export_cell {
+            Cell::Off => ui.add_enabled_ui(false, |ui| ui.put(rect, b)).inner,
+            Cell::Ready => ui.put(rect, b),
+            Cell::Running(share) => ui.put(rect, b.running(share)),
+        });
         ui.set_clip_rect(clip);
         let value = value.zip(value_rect).map(|(b, rect)| ui.add_enabled_ui(!self.value_off, |ui| ui.put(rect, b)).inner);
         if value.as_ref().is_some_and(Response::clicked) {
@@ -1537,15 +1546,10 @@ mod tests {
         h.run();
         h.get_by_label("Export").click();
         h.run();
-        assert_eq!(h.state().result, [ResultAsked::Show(1), ResultAsked::Value], "a tab, the toggle; EXPORT is off");
+        assert_eq!(h.state().result, [ResultAsked::Show(1), ResultAsked::Value], "a tab, the toggle; EXPORT, off, asks nothing");
         h.get_by_label("Count rows").click();
         h.run();
         assert_eq!(h.state().count, 1, "COUNT ROWS");
-        // EXPORT says why it is off.
-        h.get_by_label("Export").hover();
-        h.run();
-        h.run();
-        assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == EXPORT_LATER), "EXPORT's hover says why");
         // Tab reaches a result tab; Enter shows it.
         let mut h = harness(Theme::Light, Vec::new(), |ui, seen: &mut Vec<ResultAsked>| {
             ui.allocate_ui(vec2(NARROW, BAR_H), |ui| {

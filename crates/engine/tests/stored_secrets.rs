@@ -125,6 +125,9 @@ impl Connection for LoggedIn {
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {
         Box::pin(async { TransactionState::Idle })
     }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// One connections file and one secret store, shared by the windows on them.

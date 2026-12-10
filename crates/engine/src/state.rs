@@ -94,6 +94,14 @@ pub struct Connected {
     /// The query session's transaction, as the driver reported it after the last run, commit or
     /// rollback on the query connection; read it through [`Connected::transaction`].
     pub(crate) transaction: Option<Transaction>,
+    /// Moves whenever the query session may have changed what a statement reads: a statement run
+    /// on it that is not a plain read (`SET`, `USE`, `CREATE TEMPORARY …`, a write, `SELECT @n :=`),
+    /// a commit or rollback, a new query connection. A result keeps its value
+    /// ([`StatementOutcome::session`]); a re-run is offered only while it has not moved.
+    pub(crate) session_moves: u64,
+    /// [`Connected::session_moves`] right after the query connection opened: a result whose
+    /// session is past it was made after a statement that may have changed the session.
+    pub(crate) session_opened: u64,
     /// The SSH tunnel both connections run through, when the config has one.
     pub(crate) tunnel: Option<Arc<Tunnel>>,
     /// What the connect used, kept in memory for reconnects (and the query connection).
@@ -367,6 +375,9 @@ pub struct QueryTab {
     pub shown: usize,
     /// Why the last run stopped early: an error, or a cancel.
     pub error: Option<QueryError>,
+    /// How many runs' results the tab has been given: the last one's number, which its results
+    /// carry as [`StatementOutcome::run`].
+    pub runs: u64,
     /// The database each run starts in, made current first with the dialect's `USE` when the query
     /// connection is not known to be there already. After a run that got past it, it becomes the
     /// database the driver says the run left the connection in, so a `USE` in the text sticks to
@@ -377,7 +388,19 @@ pub struct QueryTab {
 impl QueryTab {
     /// A tab with `text` that has not run, on no connection, with no database of its own.
     pub fn new(id: TabId, title: String, text: String) -> QueryTab {
-        QueryTab { id, connection: None, title, text, running: None, selection: None, results: Vec::new(), shown: 0, error: None, database: None }
+        QueryTab {
+            id,
+            connection: None,
+            title,
+            text,
+            running: None,
+            selection: None,
+            results: Vec::new(),
+            shown: 0,
+            error: None,
+            runs: 0,
+            database: None,
+        }
     }
 
     /// The result the grid shows, when there is one.
@@ -397,6 +420,8 @@ impl QueryTab {
 pub struct StatementOutcome {
     /// Where the statement is in the tab text: bytes, without the `;` and the comments around it.
     pub range: Range<usize>,
+    /// The statement's text as it ran: the editor's text can change while the result is shown.
+    pub statement: Arc<str>,
     /// Behind `Arc`: up to 10,000 rows or 256 MiB of text, and the state is cloned per command.
     pub result: Arc<ResultSet>,
     /// How long the statement took, in milliseconds from sending it to its result.
@@ -406,12 +431,29 @@ pub struct StatementOutcome {
     /// With a sort: grid row `i` is `result.rows[order[i]]`. Behind `Arc`, as the result is; a new
     /// sort is a new list, which is how the value view knows its row may have changed.
     pub(crate) order: Option<Arc<[u32]>>,
+    /// [`Connected::session_moves`] as it was right after the statement ran.
+    pub(crate) session: u64,
+    /// The number of the tab's run that made it ([`QueryTab::runs`]), so that a request made for
+    /// one result is not applied to a later run's result at the same place; 0 for a result that
+    /// did not come from a run.
+    pub run: u64,
+    /// The database the query session was in right after the statement ran, as far as known;
+    /// `None` for a result that did not come from a run.
+    pub(crate) ran_in: Option<CurrentDatabase>,
+    /// SQLite: what a SQL file needs to write each held value as the literal of its own type.
+    pub(crate) literals: Option<Arc<dbee_driver::HeldLiterals>>,
 }
 
 impl StatementOutcome {
-    /// A statement's result as received, unsorted.
+    /// A statement's result as received, unsorted, without its text.
     pub fn new(range: Range<usize>, result: Arc<ResultSet>, ms: u64) -> StatementOutcome {
-        StatementOutcome { range, result, ms, sort: None, order: None }
+        StatementOutcome { range, statement: Arc::from(""), result, ms, sort: None, order: None, session: 0, run: 0, ran_in: None, literals: None }
+    }
+
+    /// The same, with the text of the statement that made it.
+    pub fn with_statement(mut self, statement: &str) -> StatementOutcome {
+        self.statement = Arc::from(statement);
+        self
     }
 
     /// The column the rows are sorted by, when they are.
@@ -752,6 +794,8 @@ impl TableTab {
 pub enum Tab {
     Table(TableTab),
     Query(QueryTab),
+    /// The page that previews, matches and runs one import of a file.
+    Import(crate::cmd::import::ImportTab),
 }
 
 impl Tab {
@@ -759,6 +803,7 @@ impl Tab {
         match self {
             Tab::Table(t) => t.id,
             Tab::Query(q) => q.id,
+            Tab::Import(i) => i.id,
         }
     }
 
@@ -767,14 +812,16 @@ impl Tab {
         match self {
             Tab::Table(t) => Some(t.connection),
             Tab::Query(q) => q.connection,
+            Tab::Import(i) => Some(i.connection),
         }
     }
 
-    /// `query` or `table`.
+    /// `query`, `table` or `import`.
     pub fn kind(&self) -> &'static str {
         match self {
             Tab::Table(_) => "table",
             Tab::Query(_) => "query",
+            Tab::Import(_) => "import",
         }
     }
 
@@ -783,6 +830,7 @@ impl Tab {
         match self {
             Tab::Table(t) => t.table.display(),
             Tab::Query(q) => q.title.clone(),
+            Tab::Import(i) => import_title(&i.into),
         }
     }
 
@@ -790,12 +838,23 @@ impl Tab {
         match self {
             Tab::Table(t) => t.selection,
             Tab::Query(q) => q.selection,
+            Tab::Import(_) => None,
         }
     }
 
     /// `{id, kind, title, connection}`, as `tab.list` and `inspect` show it.
     pub fn summary(&self) -> Json {
         json!({ "id": self.id(), "kind": self.kind(), "title": self.title(), "connection": self.connection() })
+    }
+}
+
+/// An import tab's title: `Import into prices`; `New table in public`, SQLite's
+/// `New table` (its one schema, `main`, goes unsaid).
+fn import_title(into: &crate::cmd::import::ImportInto) -> String {
+    match into {
+        crate::cmd::import::ImportInto::Table(t) => format!("Import into {}", t.name),
+        crate::cmd::import::ImportInto::NewTable { schema } if schema.is_empty() || schema == "main" => "New table".to_owned(),
+        crate::cmd::import::ImportInto::NewTable { schema } => format!("New table in {schema}"),
     }
 }
 
@@ -829,6 +888,16 @@ pub struct State {
     pub store_warning: Option<String>,
     /// Where the update stands: a newer release, its install, or nothing.
     pub update: crate::update::UpdateState,
+    /// The transfers that run, at most one per connection ([`crate::transfers`]).
+    pub transfers: Vec<crate::transfers::Transfer>,
+    /// The last transfer's outcome: its result, or its error's `{code, message, data}`; with a
+    /// database tool's `command` and `output`. In memory only, never logged.
+    pub last_transfer: Option<Json>,
+    /// The last tool search per open connection (`database.findTools`), dropped with it.
+    pub tools: Vec<(ConnectionId, crate::cmd::database::ToolState)>,
+    /// The OPEN job that replaces a connection with another database of it, and that connection:
+    /// no transfer of it starts while the job runs.
+    pub reopening: Option<(JobId, ConnectionId)>,
 }
 
 impl State {
@@ -843,6 +912,10 @@ impl State {
             next_connection: 1,
             store_warning,
             update: crate::update::UpdateState::None,
+            transfers: Vec::new(),
+            last_transfer: None,
+            tools: Vec::new(),
+            reopening: None,
         }
     }
 
@@ -881,6 +954,22 @@ impl State {
     /// The SQL rules of the connection `which` names; [`NO_CONNECTION_DIALECT`] when it names none.
     pub fn dialect(&self, which: Which) -> Dialect {
         self.connection(which).map_or(NO_CONNECTION_DIALECT, |c| c.dialect)
+    }
+
+    /// Opens an import tab into `into` on `connection`, or brings forward the one already open
+    /// for it (opening Import on a table whose page is open focuses that tab); its id.
+    pub(crate) fn open_import(&mut self, connection: ConnectionId, into: crate::cmd::import::ImportInto) -> TabId {
+        let open = self.tabs.iter().find_map(|t| match t {
+            Tab::Import(i) if i.connection == connection && i.into == into => Some(i.id),
+            _ => None,
+        });
+        let id = open.unwrap_or_else(|| {
+            let id = self.take_tab_id();
+            self.tabs.push(Tab::Import(crate::cmd::import::ImportTab { id, connection, into, draft: None, previewing: None, running: None, seq: 0 }));
+            id
+        });
+        self.active = Some(id);
+        id
     }
 
     /// A fresh tab id.

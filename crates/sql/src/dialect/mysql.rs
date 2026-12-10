@@ -55,13 +55,19 @@ pub(crate) const RULES: Rules = Rules {
         lookahead: 4,
     },
     keywords: KEYWORDS,
+    // Column names ignore case on every platform; a name holds at most 64 characters.
+    names_fold_case: true,
+    name_limit: Some(super::NameLimit::Chars(64)),
+    begin_write: "START TRANSACTION",
+    transactional_ddl: false,
     refuse,
 };
 
 /// `'value'`, but `_utf8mb4 X'…'` when it holds a backslash, whose escaping depends on the
-/// session's `sql_mode`, or a NUL, so that none reaches the statement as a raw byte.
+/// session's `sql_mode`, a NUL, so that none reaches the statement as a raw byte, or a CR, which
+/// the stock `mysql` client drops from a CR LF when it reads a file.
 pub(super) fn literal(value: &str) -> Result<String, SqlError> {
-    if !value.contains(['\\', '\0']) {
+    if !value.contains(['\\', '\0', '\r']) {
         return quoted(value, '\'');
     }
     let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
@@ -111,7 +117,8 @@ pub(crate) struct Compound {
     pub(super) depth: usize,
     /// A token here starts a statement of the body, where `IF`, `LOOP`, `REPEAT` and `WHILE` open blocks.
     fresh: bool,
-    /// The token `END` took along (`END IF`).
+    /// Where the token `END` took along (`END IF`) starts in the text: the step on that token
+    /// passes it over, so it opens no block.
     taken: Option<usize>,
     /// A `CREATE PROCEDURE`: the token after its parameter list starts a statement.
     procedure: bool,
@@ -122,7 +129,7 @@ pub(crate) struct Compound {
 impl Compound {
     pub(super) fn step(&mut self, sql: &str, toks: &[Token], k: usize) {
         let Some(t) = toks.get(k).filter(|t| code(t)) else { return };
-        if let Some(w) = word(sql, t).filter(|_| self.taken != Some(k)) {
+        if let Some(w) = word(sql, t).filter(|_| self.taken != Some(t.range.start)) {
             let is = |x: &str| w.eq_ignore_ascii_case(x);
             let next = toks.get(k + 1..).unwrap_or_default().iter().position(code).map(|p| k + 1 + p);
             if is("begin") || is("case") {
@@ -132,7 +139,7 @@ impl Compound {
                 if let Some(n) =
                     next.filter(|&n| toks.get(n).is_some_and(|t| ["if", "case", "loop", "repeat", "while"].iter().any(|x| is_word(sql, t, x))))
                 {
-                    self.taken = Some(n);
+                    self.taken = toks.get(n).map(|t| t.range.start);
                 }
             } else if self.fresh {
                 let call = sql.as_bytes().get(t.range.end) == Some(&b'(');

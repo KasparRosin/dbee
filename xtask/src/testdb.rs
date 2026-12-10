@@ -14,7 +14,13 @@
 //! passes with `--env-file`, so `exec`, `port` and `cp` parse the compose file the same way `up` did.
 //!
 //! `up` is idempotent: running containers and existing credentials are reused, so the seed runs
-//! once. New credentials (no earlier `compose.env` or `env.json`) start from a clean project.
+//! once. The containers are shared by every checkout and worktree on the machine, each with its own
+//! `target/testdb`: when they exist, `up` takes their credentials from them and leaves them alone
+//! unless run in the checkout that made them ([`plan_up`]), and `down` runs only there. New
+//! credentials (no earlier `compose.env` or `env.json`, and no containers) start from a clean project.
+//!
+//! Last, `up` warns when a kind's dump tool on `PATH` is missing or older than the newest server of
+//! that kind ([`tool_warning`]); the warning changes nothing it did.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -86,6 +92,8 @@ pub struct KindInfo {
     /// The client and its arguments for a TLS connection with the CA checked, when `up` checks one
     /// (Postgres's TLS is checked by `dbee-testkit`'s smoke test).
     pub tls: Option<&'static [&'static str]>,
+    /// Its export tool on the machine the tests run on, whose version `up` checks ([`tool_warning`]).
+    pub dump_tool: &'static str,
 }
 
 /// A database client inside a server's container.
@@ -110,6 +118,7 @@ impl Kind {
                 client: Client::Psql,
                 version_sql: "SELECT split_part(current_setting('server_version'), ' ', 1)",
                 tls: None,
+                dump_tool: "pg_dump",
             },
             Kind::MySql => &KindInfo {
                 id: "mysql",
@@ -118,6 +127,7 @@ impl Kind {
                 client: Client::MySql("mysql"),
                 version_sql: "SELECT SUBSTRING_INDEX(VERSION(), '-', 1)",
                 tls: Some(&["mysql", "--ssl-mode=VERIFY_CA"]),
+                dump_tool: "mysqldump",
             },
             Kind::MariaDb => &KindInfo {
                 id: "mariadb",
@@ -126,6 +136,7 @@ impl Kind {
                 client: Client::MySql("mariadb"),
                 version_sql: "SELECT SUBSTRING_INDEX(VERSION(), '-', 1)",
                 tls: Some(&["mariadb", "--ssl", "--ssl-verify-server-cert"]),
+                dump_tool: "mariadb-dump",
             },
         }
     }
@@ -402,9 +413,15 @@ pub fn docker_available() -> bool {
 /// image a new id, so `up --build` would recreate `init` and `sshd`. The variable does this for
 /// any Compose; the compose file's `provenance`/`sbom` keys are refused by older ones (GitHub's).
 fn compose(root: &Path) -> Command {
+    compose_with(root, &compose_file(root))
+}
+
+/// [`compose`] with another checkout's compose file `file` (the one the running servers were made
+/// from, [`plan_up`]); the env file is still this checkout's.
+fn compose_with(root: &Path, file: &Path) -> Command {
     let mut c = Command::new("docker");
     c.current_dir(root).stdin(Stdio::null()).env("BUILDX_NO_DEFAULT_ATTESTATIONS", "1");
-    c.arg("compose").args(["-p", PROJECT, "-f"]).arg(compose_file(root));
+    c.arg("compose").args(["-p", PROJECT, "-f"]).arg(file);
     let env_file = compose_env_path(root);
     let in_file = std::fs::read_to_string(&env_file).ok();
     if in_file.is_some() {
@@ -511,6 +528,241 @@ fn existing_vars(root: &Path) -> Option<ComposeVars> {
     vars.current().then_some(vars)
 }
 
+/// A container of the project, as `docker inspect` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    /// Its compose service (`com.docker.compose.service`).
+    service: String,
+    /// The compose file it was created from (`com.docker.compose.project.config_files`).
+    config_file: PathBuf,
+    image: String,
+    /// Its environment, `NAME=value` lines.
+    env: Vec<String>,
+    /// `running`, `exited`, …
+    state: String,
+    /// Its health check's status, when it has one.
+    health: Option<String>,
+    exit_code: i64,
+}
+
+/// The containers `docker ps` listed (`ids`) as `docker inspect` reports them (`v`), and each
+/// listed one it does not report readably, as `<id> (<name>)`.
+fn found_from_inspect(ids: &[&str], v: &Value) -> (Vec<Found>, Vec<String>) {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let one = |c: &Value| {
+        let (config, state) = (c.get("Config")?, c.get("State")?);
+        let labels = config.get("Labels")?;
+        Some(Found {
+            service: text(labels, "com.docker.compose.service")?,
+            config_file: text(labels, "com.docker.compose.project.config_files")?.into(),
+            image: text(config, "Image")?,
+            env: config
+                .get("Env")
+                .and_then(Value::as_array)
+                .map(|e| e.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default(),
+            state: text(state, "Status")?,
+            health: state.get("Health").and_then(|h| text(h, "Status")),
+            exit_code: state.get("ExitCode").and_then(Value::as_i64).unwrap_or(-1),
+        })
+    };
+    let reported = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+    for id in ids {
+        let entry = reported.iter().find(|c| text(c, "Id").is_some_and(|full| full.starts_with(id)));
+        match entry.and_then(one) {
+            Some(f) => found.push(f),
+            None => unreadable.push(match entry.and_then(|c| text(c, "Name")) {
+                Some(name) => format!("{id} ({})", name.trim_start_matches('/')),
+                None => (*id).to_owned(),
+            }),
+        }
+    }
+    (found, unreadable)
+}
+
+/// Refuses when Docker listed containers it did not report readably: the decisions below would
+/// otherwise take them for absent, and with none left, for a project to make anew.
+fn refuse_unreadable(unreadable: &[String], what: &str) -> Result<(), String> {
+    if unreadable.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "`{what}` left the test servers alone: Docker lists containers of project {PROJECT} that `docker inspect` did not report \
+         readably ({}). Look at them with `docker inspect <id>`; when they are not what the other checkouts are using, \
+         remove them by hand (`docker rm -f <id>`) and run it again",
+        unreadable.join(", ")
+    ))
+}
+
+/// The project's containers, and those listed but not readable ([`found_from_inspect`]). None is
+/// two empty lists.
+fn project_containers() -> Result<(Vec<Found>, Vec<String>), String> {
+    let mut ps = Command::new("docker");
+    ps.stdin(Stdio::null()).args(["ps", "--all", "--quiet", "--filter", &format!("label=com.docker.compose.project={PROJECT}")]);
+    let ids = run_captured(ps, "docker ps (the test servers' containers)")?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut inspect = Command::new("docker");
+    inspect.stdin(Stdio::null()).arg("inspect").args(&ids);
+    let out = run_captured(inspect, "docker inspect (the test servers' containers)")?;
+    let v: Value = serde_json::from_str(&out).map_err(|e| format!("docker inspect: {e}"))?;
+    Ok(found_from_inspect(&ids, &v))
+}
+
+/// The compose file the containers were made from: one for all of them, else `Err`.
+fn owner(found: &[Found]) -> Result<Option<&Path>, String> {
+    let Some(first) = found.first() else { return Ok(None) };
+    match found.iter().find(|f| f.config_file != first.config_file) {
+        None => Ok(Some(&first.config_file)),
+        Some(other) => Err(format!(
+            "the test servers were made from two compose files ({} and {}): run `cargo xtask testdb down` in one of those checkouts",
+            first.config_file.display(),
+            other.config_file.display()
+        )),
+    }
+}
+
+/// The checkout a compose file `<checkout>/xtask/testdb/compose.yml` belongs to.
+fn checkout_of(compose_file: &Path) -> &Path {
+    compose_file.ancestors().nth(3).unwrap_or(compose_file)
+}
+
+/// The credentials and images the containers run with, read from their environment; `None` when
+/// a container they come from is missing.
+fn running_vars(found: &[Found]) -> Option<ComposeVars> {
+    let var = |service: &str, name: &str| {
+        let f = found.iter().find(|f| f.service == service)?;
+        f.env.iter().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).map(str::to_owned)
+    };
+    let mut images = Vec::new();
+    for s in &SERVICES {
+        images.push((image_var(s.name), found.iter().find(|f| f.service == s.name)?.image.clone()));
+    }
+    Some(ComposeVars {
+        password: var("sshd", VAR_PASSWORD)?,
+        passphrase: var("init", VAR_PASSPHRASE)?,
+        hosts: var("init", VAR_HOSTS)?,
+        forwards: var("sshd", VAR_FORWARDS)?,
+        images,
+    })
+}
+
+/// Every server runs and is healthy, and `init` finished.
+fn all_ready(found: &[Found]) -> bool {
+    let ready = |name: &str| found.iter().any(|f| f.service == name && f.state == "running" && f.health.as_deref() == Some("healthy"));
+    SERVICES.iter().all(|s| ready(s.name)) && ready("sshd") && found.iter().any(|f| f.service == "init" && f.state == "exited" && f.exit_code == 0)
+}
+
+/// What `up` does, decided from the project's containers before it touches any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Plan {
+    /// The credentials and images to write to `compose.env`; `None`: new credentials.
+    vars: Option<ComposeVars>,
+    /// `down -v` first, to clear volumes made with other credentials.
+    clean: bool,
+    /// What `docker compose up` does; `None`: the servers run, `up` leaves them alone.
+    up: Option<Up>,
+}
+
+/// The `docker compose up` a plan runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Up {
+    /// The checkout that owns the servers (or makes them): `up --build` with its own file, which
+    /// applies its edits.
+    Build(PathBuf),
+    /// Another checkout: only the stopped `services` are started, from the owner's compose `file`,
+    /// with no build and no recreate of anything, so a running server is never touched.
+    Start { file: PathBuf, services: Vec<String> },
+}
+
+impl Up {
+    /// The compose file `up` runs with.
+    fn file(&self) -> &Path {
+        match self {
+            Up::Build(file) | Up::Start { file, .. } => file,
+        }
+    }
+
+    /// The arguments after `docker compose -f <file>`.
+    fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["up", "-d", "--wait", "--wait-timeout", &WAIT_TIMEOUT_SECS.to_string()].map(String::from).to_vec();
+        match self {
+            Up::Build(_) => args.push("--build".into()),
+            Up::Start { services, .. } => {
+                args.extend(["--no-build", "--no-recreate", "--no-deps"].map(String::from));
+                args.extend(services.iter().cloned());
+            }
+        }
+        args
+    }
+}
+
+/// The servers (and the sshd) whose containers do not run: what another checkout may start.
+fn stopped_services(found: &[Found]) -> Vec<String> {
+    found.iter().filter(|f| f.service != "init" && f.state != "running").map(|f| f.service.clone()).collect()
+}
+
+/// `up`'s decision. `found` are the project's containers, `unreadable` those Docker listed but did
+/// not report readably (any refuses), `own` this checkout's compose file,
+/// `own_vars` its `compose.env` ([`existing_vars`]), and `owner_exists` whether the compose file
+/// the containers were made from is still there.
+///
+/// The containers are shared by every checkout on the machine, and `docker compose up` recreates
+/// a container whose definition differs from the one it was made with: other credentials, or a
+/// compose file at another path (the database servers bind-mount their seed from beside it). So
+/// when containers exist, their own credentials are used, and only the checkout that made them
+/// runs `up` with its own file; another checkout runs it with that one, and only to start what
+/// does not run. Only a project without containers is cleaned or made new.
+fn plan_up(found: &[Found], unreadable: &[String], own: &Path, own_vars: Option<ComposeVars>, owner_exists: bool) -> Result<Plan, String> {
+    refuse_unreadable(unreadable, "cargo xtask testdb up")?;
+    let Some(owner) = owner(found)? else {
+        return Ok(Plan { clean: own_vars.is_none(), vars: own_vars, up: Some(Up::Build(own.to_path_buf())) });
+    };
+    let made_in = checkout_of(owner).display();
+    let vars = running_vars(found)
+        .ok_or_else(|| format!("the test servers made in {made_in} are incomplete: run `cargo xtask testdb down` there, then `up`"))?;
+    if !vars.current() {
+        return Err(format!(
+            "the test servers made in {made_in} run other images or services than this checkout's SERVICES: \
+             they are left alone; replacing them is `cargo xtask testdb down` there, then `up`"
+        ));
+    }
+    let stopped = stopped_services(found);
+    let up = if owner == own {
+        Some(Up::Build(own.to_path_buf()))
+    } else if all_ready(found) || stopped.is_empty() {
+        // Running but not (yet) healthy is left alone: the checks below say which server fails.
+        None
+    } else if owner_exists {
+        Some(Up::Start { file: owner.to_path_buf(), services: stopped })
+    } else {
+        return Err(format!(
+            "some test servers do not run, and {}, which they were made from, is gone: run `cargo xtask testdb down`, then `up`",
+            owner.display()
+        ));
+    };
+    Ok(Plan { vars: Some(vars), clean: false, up })
+}
+
+/// `down`'s decision: refused when no container was made in this checkout and one was made in
+/// another that is still there (`exists`), as other checkouts may be using them.
+fn check_down(found: &[Found], unreadable: &[String], own: &Path, exists: impl Fn(&Path) -> bool) -> Result<(), String> {
+    refuse_unreadable(unreadable, "cargo xtask testdb down")?;
+    if found.iter().any(|f| f.config_file == own) {
+        return Ok(());
+    }
+    match found.iter().find(|f| exists(&f.config_file)) {
+        Some(f) => Err(format!(
+            "the test servers were made in {} and other checkouts may be using them: run `cargo xtask testdb down` there",
+            checkout_of(&f.config_file).display()
+        )),
+        None => Ok(()),
+    }
+}
+
 fn compose_port(root: &Path, service: &str, port: u16) -> Result<u16, String> {
     let mut c = compose(root);
     c.args(["port", service, &port.to_string()]);
@@ -577,26 +829,95 @@ fn check(root: &Path, s: &Service, password: &str) -> Result<Server, String> {
     })
 }
 
+/// The release a version text starts with, as numbers: `[18, 7]` for `18.7`, `[13, 0, 2]` for
+/// `13.0.2-MariaDB`, `[19]` for `19devel`; `None` without a leading number.
+fn release_parts(text: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    for part in text.split('.') {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(n) = digits.parse() else { break };
+        parts.push(n);
+        if digits.len() < part.len() {
+            break;
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The family and version a dump tool's `--version` line names (the forms `dbee-dump` reads;
+/// `dbee_dump::tools::parse_version_line` is the product's reading, which `xtask` does not build
+/// on, as `dbee-dump` brings the keyring stack): `(PostgreSQL) 18.7`, `Ver 26.10.0`,
+/// `Ver 10.13 Distrib 5.7.44,`, `Distrib 10.11.19-MariaDB,`, `from 13.0.2-MariaDB,`.
+fn tool_version(line: &str) -> Option<(Kind, String)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let after = |word: &str| words.iter().position(|w| *w == word).and_then(|i| words.get(i + 1)).copied();
+    if let Some(v) = after("(PostgreSQL)") {
+        return Some((Kind::Postgres, v.to_owned()));
+    }
+    let token = after("from").or_else(|| after("Distrib")).or_else(|| after("Ver"))?.trim_end_matches(',');
+    match token.split_once("-MariaDB") {
+        Some((v, _)) => Some((Kind::MariaDb, v.to_owned())),
+        None => Some((Kind::MySql, token.to_owned())),
+    }
+}
+
+/// `up`'s warning about `kind`'s dump tool on `PATH` ([`KindInfo::dump_tool`]), from the first
+/// line of its `--version` (`None`: it did not run): missing, of another family, or older than
+/// the newest server of `kind` in [`SERVICES`], compared on as many parts as that server's
+/// release has. A bump of [`SERVICES`] without the tools' bump then shows here, before the tool
+/// tests skip (or fail under `DBEE_REQUIRE_ORACLES=1`).
+fn tool_warning(kind: Kind, line: Option<&str>) -> Option<String> {
+    let newest = SERVICES.iter().filter(|s| s.kind == kind).filter_map(|s| Some((release_parts(s.release)?, s))).max_by(|a, b| a.0.cmp(&b.0))?;
+    let (info, tool) = (kind.info(), kind.info().dump_tool);
+    let hint = "the tool tests skip, or fail under DBEE_REQUIRE_ORACLES=1: install the database tools docs/testing.md §3 lists";
+    let Some(line) = line else {
+        return Some(format!("warning: {tool} is not on PATH: {hint}"));
+    };
+    let found = tool_version(line).and_then(|(family, text)| Some((family, release_parts(&text)?)));
+    let Some((family, version)) = found else {
+        return Some(format!("warning: {tool} on PATH did not tell its version ({line:?}): {hint}"));
+    };
+    if family != kind {
+        return Some(format!("warning: {tool} on PATH is {}'s, not {}'s: {hint}", family.info().product, info.product));
+    }
+    let (release, server) = newest;
+    let shown = version.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+    (version.iter().take(release.len()).copied().collect::<Vec<_>>() < release)
+        .then(|| format!("warning: {tool} {shown} is older than {}'s {} {}: {hint}", server.name, info.product, server.release))
+}
+
+/// The first line `tool --version` prints on stdout, run from `PATH`; `None` when it does not run.
+fn tool_line(tool: &str) -> Option<String> {
+    let out = Command::new(tool).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned)
+}
+
 /// Start (or reuse) the servers and write `env.json`.
 pub fn up(root: &Path) -> Result<Env, String> {
     if !docker_available() {
         return Err("Docker is not available".into());
     }
-    let vars = match existing_vars(root) {
-        Some(v) => v,
-        None => {
-            // New credentials: volumes from an earlier run hold other passwords and keys.
-            let mut c = compose(root);
-            c.args(["down", "-v", "--remove-orphans"]);
-            run_shown(c, "docker compose down -v (new credentials)")?;
-            ComposeVars::new(secret(), secret())
-        }
-    };
+    let (found, unreadable) = project_containers()?;
+    let owner_exists = owner(&found).ok().flatten().is_some_and(Path::exists);
+    let plan = plan_up(&found, &unreadable, &compose_file(root), existing_vars(root), owner_exists)?;
+    if plan.clean {
+        // New credentials and no containers: volumes from an earlier run hold other passwords and keys.
+        let mut c = compose(root);
+        c.args(["down", "-v", "--remove-orphans"]);
+        run_shown(c, "docker compose down -v (new credentials, no containers)")?;
+    }
+    let vars = plan.vars.unwrap_or_else(|| ComposeVars::new(secret(), secret()));
     write_private(&compose_env_path(root), &vars.render())?;
 
-    let mut c = compose(root);
-    c.args(["up", "-d", "--wait", "--wait-timeout", &WAIT_TIMEOUT_SECS.to_string(), "--build"]);
-    run_shown(c, "docker compose up -d --wait --build")?;
+    match plan.up {
+        Some(up) => {
+            let mut c = compose_with(root, up.file());
+            let args = up.args();
+            c.args(&args);
+            run_shown(c, &format!("docker compose -f {} {}", up.file().display(), args.join(" ")))?;
+        }
+        None => eprintln!("the test servers run, made in another checkout: reusing them as they are"),
+    }
 
     let servers = SERVICES.iter().map(|s| check(root, s, &vars.password)).collect::<Result<Vec<_>, _>>()?;
     let ssh = compose_port(root, "sshd", 22)?;
@@ -639,6 +960,12 @@ pub fn up(root: &Path) -> Result<Env, String> {
         ca_file: keys.join("ca.crt"),
     };
     write_env(&env_path(root), &env)?;
+    // Only a warning: what the tools are never changes what `up` does to the servers.
+    for kind in Kind::ALL {
+        if let Some(warning) = tool_warning(kind, tool_line(kind.info().dump_tool).as_deref()) {
+            eprintln!("{warning}");
+        }
+    }
     Ok(env)
 }
 
@@ -651,11 +978,15 @@ fn print_env(root: &Path, env: &Env) {
     println!("env file: {}", env_path(root).display());
 }
 
-/// Stop and remove the servers, their volumes and `target/testdb`.
+/// Stop and remove the servers, their volumes and `target/testdb`; only in the checkout that made
+/// them ([`check_down`]).
 pub fn down(root: &Path) -> Result<(), String> {
     if !docker_available() {
         return Err("Docker is not available".into());
     }
+    let (found, unreadable) = project_containers()?;
+    // A checkout whose existence cannot be read counts as there.
+    check_down(&found, &unreadable, &compose_file(root), |p| p.try_exists().unwrap_or(true))?;
     let mut c = compose(root);
     c.args(["down", "-v", "--remove-orphans"]);
     run_shown(c, "docker compose down -v")?;
@@ -816,6 +1147,228 @@ mod tests {
         assert!(sets("A=1\nDBEE_IMAGE_PG14=x\n", "DBEE_IMAGE_PG14") && !sets("DBEE_IMAGE_PG14_X=1\n", "DBEE_IMAGE_PG14"));
     }
 
+    const MAIN: &str = "/home/u/dbee/xtask/testdb/compose.yml";
+    const WORKTREE: &str = "/home/u/dbee/target/wt/b/xtask/testdb/compose.yml";
+
+    /// The project as `up` leaves it: every container made from `owner` with password `pw`.
+    fn project(owner: &str, pw: &str) -> Vec<Found> {
+        let vars = ComposeVars::new(pw.into(), format!("{pw}-phrase"));
+        let found = |service: &str, image: &str, env: Vec<String>| Found {
+            service: service.into(),
+            config_file: owner.into(),
+            image: image.into(),
+            env,
+            state: "running".into(),
+            health: Some("healthy".into()),
+            exit_code: 0,
+        };
+        let mut out: Vec<Found> = SERVICES.iter().map(|s| found(s.name, s.image, vec![format!("MYSQL_ROOT_PASSWORD={pw}")])).collect();
+        out.push(found(
+            "sshd",
+            "dbee-testdb-tools:local",
+            vec![format!("{VAR_PASSWORD}={}", vars.password), format!("{VAR_FORWARDS}={}", vars.forwards), "PATH=/usr/bin".into()],
+        ));
+        out.push(Found {
+            state: "exited".into(),
+            health: None,
+            ..found("init", "dbee-testdb-tools:local", vec![format!("{VAR_PASSPHRASE}={}", vars.passphrase), format!("{VAR_HOSTS}={}", vars.hosts)])
+        });
+        out
+    }
+
+    fn stopped(mut found: Vec<Found>, service: &str) -> Vec<Found> {
+        for f in found.iter_mut().filter(|f| f.service == service) {
+            (f.state, f.health, f.exit_code) = ("exited".into(), None, 137);
+        }
+        found
+    }
+
+    #[test]
+    fn up_from_a_second_checkout_reuses_running_containers() {
+        let running = ComposeVars::new("pw".into(), "pw-phrase".into());
+        // With no compose.env, with another checkout's credentials, and with the same ones: the
+        // servers run healthy, so `up` neither cleans nor runs `docker compose up`, and writes the
+        // credentials the containers run with.
+        for own in [None, Some(ComposeVars::new("other".into(), "other-phrase".into())), Some(running.clone())] {
+            let plan = plan_up(&project(MAIN, "pw"), &[], Path::new(WORKTREE), own.clone(), true);
+            assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: None }), "own {own:?}");
+        }
+        // A server that stopped is started with the compose file it was made from: from that path
+        // and with those credentials `docker compose up` recreates none of the others.
+        let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, true);
+        let start = Up::Start { file: MAIN.into(), services: vec!["mysql57".into()] };
+        assert_eq!(plan, Ok(Plan { vars: Some(running.clone()), clean: false, up: Some(start) }));
+        // That checkout is gone: nothing is started from another path.
+        let gone = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, false);
+        assert!(gone.as_ref().is_err_and(|e| e.contains(MAIN) && e.contains("testdb down")), "{gone:?}");
+    }
+
+    #[test]
+    fn missing_compose_env_never_runs_down() {
+        for found in [project(MAIN, "pw"), stopped(project(MAIN, "pw"), "pg14"), stopped(stopped(project(MAIN, "pw"), "sshd"), "pgnew")] {
+            for own in [WORKTREE, MAIN] {
+                let plan = plan_up(&found, &[], Path::new(own), None, true);
+                assert!(plan.as_ref().is_ok_and(|p| !p.clean && p.vars.is_some()), "{own}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn up_with_no_containers_creates_them() {
+        // Nothing runs, so nothing is disturbed: new credentials start from clean volumes.
+        let fresh = plan_up(&[], &[], Path::new(WORKTREE), None, false);
+        assert_eq!(fresh, Ok(Plan { vars: None, clean: true, up: Some(Up::Build(WORKTREE.into())) }));
+        let own = ComposeVars::new("pw".into(), "pp".into());
+        let again = plan_up(&[], &[], Path::new(WORKTREE), Some(own.clone()), false);
+        assert_eq!(again, Ok(Plan { vars: Some(own), clean: false, up: Some(Up::Build(WORKTREE.into())) }));
+    }
+
+    #[test]
+    fn up_in_the_owning_checkout_keeps_the_running_credentials() {
+        let running = ComposeVars::new("pw".into(), "pw-phrase".into());
+        // Its own `up --build` applies its own edits; a compose.env with other credentials would
+        // recreate every server on volumes holding the old password, so the containers' win.
+        let plan = plan_up(&project(MAIN, "pw"), &[], Path::new(MAIN), Some(ComposeVars::new("x".into(), "y".into())), true);
+        assert_eq!(plan, Ok(Plan { vars: Some(running), clean: false, up: Some(Up::Build(MAIN.into())) }));
+    }
+
+    #[test]
+    fn non_owner_with_one_stopped_server_starts_only_it() {
+        let plan = plan_up(&stopped(project(MAIN, "pw"), "mysql57"), &[], Path::new(WORKTREE), None, true).unwrap();
+        let up = plan.up.unwrap();
+        assert_eq!(up.file(), Path::new(MAIN));
+        let args = up.args();
+        assert_eq!(args.last().map(String::as_str), Some("mysql57"), "{args:?}");
+        for flag in ["--no-build", "--no-recreate", "--no-deps"] {
+            assert!(args.iter().any(|a| a == flag), "{flag}: {args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "--build"), "{args:?}");
+        // No running service is named: Compose would act on it.
+        let named: Vec<&String> = args.iter().filter(|a| project(MAIN, "pw").iter().any(|f| &f.service == *a)).collect();
+        assert_eq!(named, ["mysql57"]);
+    }
+
+    #[test]
+    fn non_owner_plan_never_builds() {
+        let states = [
+            project(MAIN, "pw"),
+            stopped(project(MAIN, "pw"), "mysql57"),
+            stopped(project(MAIN, "pw"), "pg14"),
+            stopped(stopped(project(MAIN, "pw"), "sshd"), "pgnew"),
+            stopped(project(MAIN, "pw"), "init"),
+            {
+                let mut unhealthy = project(MAIN, "pw");
+                unhealthy[0].health = Some("starting".into());
+                unhealthy
+            },
+        ];
+        for found in states {
+            for own in [None, Some(ComposeVars::new("x".into(), "y".into()))] {
+                for exists in [true, false] {
+                    let Ok(plan) = plan_up(&found, &[], Path::new(WORKTREE), own.clone(), exists) else { continue };
+                    assert!(!plan.clean, "{plan:?}");
+                    let Some(up) = plan.up else { continue };
+                    let args = up.args();
+                    assert!(!args.iter().any(|a| a == "--build"), "{args:?}");
+                    let running: Vec<&Found> = found.iter().filter(|f| f.state == "running").collect();
+                    assert!(!running.iter().any(|f| args.contains(&f.service)), "a running service is named: {args:?}");
+                    assert!(matches!(up, Up::Start { ref services, .. } if !services.is_empty()), "{up:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn up_refuses_a_project_it_cannot_reuse() {
+        // Servers of other images (another SERVICES): reusing them fails the checks, replacing them
+        // breaks whoever uses them. `down` is a deliberate step.
+        let mut other = project(MAIN, "pw");
+        other[4].image = "mysql:9.7".into();
+        // A project missing a container: its credentials cannot be read back.
+        let partial: Vec<Found> = project(MAIN, "pw").into_iter().filter(|f| f.service != "init").collect();
+        // Containers made from two compose files.
+        let mut mixed = project(MAIN, "pw");
+        mixed[0].config_file = WORKTREE.into();
+        for found in [other, partial, mixed] {
+            for own in [WORKTREE, MAIN] {
+                let plan = plan_up(&found, &[], Path::new(own), None, true);
+                assert!(plan.as_ref().is_err_and(|e| e.contains("testdb down")), "{own}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn down_only_from_the_checkout_that_made_the_servers() {
+        let all = |_: &Path| true;
+        assert_eq!(check_down(&project(MAIN, "pw"), &[], Path::new(MAIN), all), Ok(()));
+        assert_eq!(check_down(&[], &[], Path::new(WORKTREE), all), Ok(()));
+        let refused = check_down(&project(MAIN, "pw"), &[], Path::new(WORKTREE), all);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("made in /home/u/dbee and")), "{refused:?}");
+        // That checkout is gone: no one else can take them down.
+        assert_eq!(check_down(&project(MAIN, "pw"), &[], Path::new(WORKTREE), |_: &Path| false), Ok(()));
+        // Made from two compose files, this one among them.
+        let mut mixed = project(MAIN, "pw");
+        mixed[0].config_file = WORKTREE.into();
+        assert_eq!(check_down(&mixed, &[], Path::new(WORKTREE), all), Ok(()));
+    }
+
+    #[test]
+    fn unreadable_containers_refuse_up() {
+        // Docker listed a container that could not be read: "no containers" or "all healthy" would
+        // be a guess, and the guess that nothing runs is the one that removes the servers.
+        let unreadable = ["0123456789ab (dbee-testdb-pg14-1)".to_owned()];
+        for found in [Vec::new(), project(MAIN, "pw")] {
+            for (own, own_vars) in [(WORKTREE, None), (MAIN, Some(ComposeVars::new("pw".into(), "pp".into())))] {
+                let plan = plan_up(&found, &unreadable, Path::new(own), own_vars, true);
+                assert!(plan.as_ref().is_err_and(|e| e.contains("0123456789ab (dbee-testdb-pg14-1)")), "{own}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_containers_refuse_down() {
+        let unreadable = ["0123456789ab".to_owned()];
+        for found in [Vec::new(), project(MAIN, "pw")] {
+            for own in [WORKTREE, MAIN] {
+                let down = check_down(&found, &unreadable, Path::new(own), |_: &Path| false);
+                assert!(down.as_ref().is_err_and(|e| e.contains("0123456789ab")), "{own}: {down:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn containers_from_docker_inspect() {
+        let v: Value = serde_json::from_str(
+            r#"[{"Id":"aaaaaaaaaaaa0000","Name":"/dbee-testdb-pg14-1",
+                 "Config":{"Image":"postgres:14-alpine","Env":["POSTGRES_PASSWORD=pw","PATH=/bin"],
+                  "Labels":{"com.docker.compose.service":"pg14","com.docker.compose.project.config_files":"/r/xtask/testdb/compose.yml"}},
+                 "State":{"Status":"running","ExitCode":0,"Health":{"Status":"healthy"}}},
+                {"Id":"bbbbbbbbbbbb0000","Name":"/dbee-testdb-init-1",
+                 "Config":{"Image":"dbee-testdb-tools:local","Env":null,
+                  "Labels":{"com.docker.compose.service":"init","com.docker.compose.project.config_files":"/r/xtask/testdb/compose.yml"}},
+                 "State":{"Status":"exited","ExitCode":0}},
+                {"Id":"cccccccccccc0000","Name":"/dbee-testdb-sshd-1",
+                 "Config":{"Image":"x","Labels":{"com.docker.compose.service":"sshd"}},"State":{"Status":"running","ExitCode":0}}]"#,
+        )
+        .unwrap();
+        let ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"];
+        let (found, unreadable) = found_from_inspect(&ids, &v);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].service, "pg14");
+        assert_eq!(found[0].config_file, PathBuf::from("/r/xtask/testdb/compose.yml"));
+        assert_eq!(found[0].env, ["POSTGRES_PASSWORD=pw", "PATH=/bin"]);
+        assert_eq!((found[0].state.as_str(), found[0].health.as_deref()), ("running", Some("healthy")));
+        assert_eq!((found[1].service.as_str(), found[1].state.as_str(), found[1].health.as_deref(), found[1].exit_code), ("init", "exited", None, 0));
+        assert!(found[1].env.is_empty());
+        // Listed but without its compose file label, and listed but not reported at all.
+        assert_eq!(unreadable, ["cccccccccccc (dbee-testdb-sshd-1)", "dddddddddddd"]);
+        // Output that is not a list of containers reads none of them.
+        assert_eq!(
+            found_from_inspect(&ids[..2], &json!({"Id": "aaaaaaaaaaaa"})),
+            (Vec::new(), vec!["aaaaaaaaaaaa".to_owned(), "bbbbbbbbbbbb".to_owned()])
+        );
+    }
+
     #[test]
     fn secrets_are_24_hex_and_differ() {
         let (a, b) = (secret(), secret());
@@ -837,5 +1390,37 @@ mod tests {
     fn known_hosts_line_from_host_key() {
         assert_eq!(known_hosts_line(2222, "ssh-ed25519 AAAAC3Nza dbee-testdb-host\n").as_deref(), Some("[127.0.0.1]:2222 ssh-ed25519 AAAAC3Nza"));
         assert_eq!(known_hosts_line(2222, "garbage"), None);
+    }
+
+    #[test]
+    fn testdb_tool_check_names_an_old_tool() {
+        // The development image's tools, and a newer one: no warning.
+        for (kind, line) in [
+            (Kind::Postgres, "pg_dump (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg26.04+5)"),
+            (Kind::Postgres, "pg_dump (PostgreSQL) 19devel"),
+            (Kind::MySql, "mysqldump  Ver 26.10.0 for Linux on x86_64 (MySQL Community Server - GPL)"),
+            (Kind::MariaDb, "mariadb-dump from 13.0.2-MariaDB, client 10.20 for debian-linux-gnu (x86_64)"),
+        ] {
+            assert_eq!(tool_warning(kind, Some(line)), None, "{line}");
+        }
+        // Older than the newest server of its family: the tool, its version, the server and its release.
+        let old = |kind, line| tool_warning(kind, Some(line)).unwrap_or_default();
+        let w = old(Kind::Postgres, "pg_dump (PostgreSQL) 14.25 (Ubuntu 14.25-1.pgdg26.04+1)");
+        assert!(w.starts_with("warning: pg_dump 14.25 is older than pgnew's Postgres 18"), "{w}");
+        assert!(w.contains("DBEE_REQUIRE_ORACLES=1") && w.contains("docs/testing.md"), "{w}");
+        let w = old(Kind::MySql, "mysqldump  Ver 8.0.46 for Linux on x86_64 (MySQL Community Server - GPL)");
+        assert!(w.starts_with("warning: mysqldump 8.0.46 is older than mysqlnew's MySQL 26.10"), "{w}");
+        let w = old(Kind::MySql, "mysqldump  Ver 10.13 Distrib 5.7.44, for Linux (x86_64)");
+        assert!(w.starts_with("warning: mysqldump 5.7.44 is older than mysqlnew's MySQL 26.10"), "{w}");
+        let w = old(Kind::MariaDb, "mariadb-dump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)");
+        assert!(w.starts_with("warning: mariadb-dump 10.11.19 is older than mariadbnew's MariaDB 13.0"), "{w}");
+        // MariaDB's mysqldump is no MySQL tool.
+        let w = old(Kind::MySql, "mysqldump  Ver 10.19 Distrib 10.11.19-MariaDB, for debian-linux-gnu (x86_64)");
+        assert!(w.starts_with("warning: mysqldump on PATH is MariaDB's, not MySQL's"), "{w}");
+        // Missing, or no version line dbee reads.
+        let w = tool_warning(Kind::MariaDb, None).unwrap_or_default();
+        assert!(w.starts_with("warning: mariadb-dump is not on PATH"), "{w}");
+        let w = old(Kind::Postgres, "pg_dump: unknown option");
+        assert!(w.starts_with("warning: pg_dump on PATH did not tell its version"), "{w}");
     }
 }

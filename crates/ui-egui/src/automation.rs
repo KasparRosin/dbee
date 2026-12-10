@@ -140,6 +140,19 @@ impl Tags {
         self.insert(Entry { id: id.to_string(), rect, visible: false, shows: Shows::Nothing, enabled: true, focusable: None });
     }
 
+    /// Lists `id` with `value` and no widget of the window's: something going on outside it (the
+    /// system's file picker), listed with `visible: false`.
+    pub fn fact(&mut self, id: &str, value: impl Into<Json>) {
+        self.insert(Entry {
+            id: id.to_string(),
+            rect: Rect::ZERO,
+            visible: false,
+            shows: Shows::Value(value.into()),
+            enabled: true,
+            focusable: None,
+        });
+    }
+
     fn insert(&mut self, entry: Entry) {
         let id = entry.id.as_str();
         match self.index.get(id).and_then(|&i| self.entries.get_mut(i)) {
@@ -182,6 +195,11 @@ impl Tags {
     /// scrolled out of view.
     pub fn rect(&self, id: &str) -> Option<Rect> {
         self.entry(id).filter(|e| e.visible).map(|e| e.rect)
+    }
+
+    /// `id` was drawn in view and on: a click there is meant to act.
+    pub fn on(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|e| e.visible && e.enabled)
     }
 
     /// The egui widget `id` names, when it was drawn in view, enabled, and can take the keyboard
@@ -232,12 +250,18 @@ impl Tags {
         self.entries.iter().map(|e| e.id.as_str()).collect()
     }
 
-    /// `[{id, rect: [x, y, width, height], visible?, value?, masked?, set?, enabled?}]`, as
+    /// `[{id, rect: [x, y, width, height], visible?, value?, masked?, set?, enabled?, focused?}]`, as
     /// `ui.inspect` lists them: `visible: false` for a widget scrolled out of view, `value` for a
     /// widget that shows one, `masked: true` and `set` for a secret field, `enabled: false` for a
     /// disabled widget. The cells of [`CellBlock`]s not tagged one by one come last, at most
     /// [`MAX_LISTED_CELLS`] of them.
     pub fn to_json(&self) -> Json {
+        self.to_json_focused(None)
+    }
+
+    /// [`Tags::to_json`], with `focused: true` on the widget whose egui id is `focus` (the one
+    /// that has the keyboard).
+    pub fn to_json_focused(&self, focus: Option<egui::Id>) -> Json {
         let rect = |r: Rect| json!([r.min.x, r.min.y, r.width(), r.height()]);
         let mut out: Vec<Json> = self
             .entries
@@ -261,6 +285,9 @@ impl Tags {
                 }
                 if !e.enabled {
                     m.insert("enabled".into(), json!(false));
+                }
+                if focus.is_some() && e.focusable == focus {
+                    m.insert("focused".into(), json!(true));
                 }
                 Json::Object(m)
             })

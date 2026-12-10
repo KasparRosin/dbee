@@ -32,6 +32,10 @@ pub const DIALOG_HEAD_GAP: f32 = 6.0;
 pub const DIALOG_BODY_GAP: f32 = 12.0;
 pub const DIALOG_BUTTON_MIN_W: f32 = 80.0;
 pub const DIALOG_BUTTON_GAP: f32 = 8.0;
+/// A wide dialog (a tool's output) is this wide, or the window less `DIALOG_MARGIN` either side;
+/// a dialog ends at least `DIALOG_MARGIN` above the window's bottom, its body scrolling past that.
+pub const DIALOG_WIDE_W: f32 = 640.0;
+pub const DIALOG_MARGIN: f32 = 16.0;
 /// An icon button (`button/icon`): a square of this side.
 pub const ICON_BUTTON: f32 = 28.0;
 /// A bar button (`button/bar`): this tall, the icon kind as wide; the label kind has 12 between
@@ -57,6 +61,20 @@ pub const DROPDOWN_GAP: f32 = 6.0;
 /// A checkbox (`checkbox`): its box, and between the box and its label.
 pub const CHECKBOX_BOX: f32 = 14.0;
 pub const CHECKBOX_GAP: f32 = 8.0;
+/// A mixed checkbox's dash: this wide, this thick (the check's weight).
+pub const CHECKBOX_MIXED_W: f32 = 8.0;
+pub const CHECKBOX_MIXED_LINE: f32 = 1.5;
+/// A check list (`check_list`): rows this tall; this many show before it scrolls, or this many in a
+/// small window.
+pub const CHECK_LIST_ROW_H: f32 = ROW_H;
+pub const CHECK_LIST_ROWS: usize = 6;
+pub const CHECK_LIST_SHORT_ROWS: usize = 4;
+/// A log box (`log box`): this many lines show (or this many when short of room), its text this
+/// far inside its 1 px edge, across and down.
+pub const LOG_BOX_ROWS: usize = 12;
+pub const LOG_BOX_SHORT_ROWS: usize = 6;
+pub const LOG_BOX_PAD_X: i8 = 8;
+pub const LOG_BOX_PAD_Y: i8 = 4;
 /// A segmented control (`segmented`): a box this tall, its segments this tall inside its 1 px
 /// edge; a caps segment has this between its ends and its words; a segment ends in a 1 px slot
 /// for the divider between it and the next.
@@ -104,6 +122,10 @@ pub const TOAST_ACTION_H: f32 = 28.0;
 pub const TOAST_ACTION_PAD_X: f32 = 12.0;
 /// A toast's close: the square round its glyph that a click reaches.
 pub const TOAST_CLOSE: f32 = 28.0;
+/// A toast's warning lines: at most this many, then `and N more`; the first this far under the
+/// words.
+pub const TOAST_WARNINGS: usize = 3;
+pub const TOAST_WARNING_GAP: f32 = 4.0;
 /// Where toasts stand: this far from the window's right edge and above what they sit on (the
 /// status bar), and this far apart.
 pub const TOAST_MARGIN: f32 = 12.0;
@@ -381,6 +403,9 @@ pub const ERROR_BAND_HEAD_GAP: f32 = 12.0;
 pub const ERROR_BAND_ACTIONS_GAP: f32 = 12.0;
 pub const ERROR_BAND_ACTION_GAP: f32 = 8.0;
 pub const ERROR_BAND_HEADING_MIN: f32 = 120.0;
+/// The most rows the band's message, detail or hint takes; the rest is cut with `…` and the whole
+/// shows on hover.
+pub const ERROR_BAND_ROWS: usize = 6;
 /// The strip (a result or a note, as the connection form shows one above its bar): its edge down
 /// the left this wide; its words this far under its top line and over its bottom; at most this
 /// many lines of them in view, the rest scrolling.

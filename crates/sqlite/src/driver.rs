@@ -1,14 +1,19 @@
 //! SQLite behind the driver interface: [`SqliteDriver`], and the traits on [`SqliteConnection`]
 //! and [`Canceller`], each method forwarding to the connection's own.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dbee_config::DbKind;
 use dbee_core::{Catalog, ResultSet, TableRef, TableStructure};
-use dbee_driver::{ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, Limits, ServerInfo, Target, TransactionState};
+use dbee_driver::transfer::{Progress, RowsOut, StreamEnd};
+use dbee_driver::{
+    ApplyError, ApplyGate, BoxFuture, Cancel, Connection, DbFuture, Driver, FileRan, Limits, ServerInfo, Stopped, Target, TransactionState,
+};
 use dbee_sql::Dialect;
 
 use crate::connect::{self, Canceller, SqliteConnection};
+use crate::whole;
 
 /// The SQLite driver: a database file on this machine.
 #[derive(Debug, Clone, Copy, Default)]
@@ -25,6 +30,23 @@ impl Driver for SqliteDriver {
             Ok(conn)
         })
     }
+
+    fn copy_file<'a>(&'a self, from: &'a Path, to: &'a Path, allowed_dirs: Option<&'a [PathBuf]>, stopped: Stopped) -> DbFuture<'a, ()> {
+        let (from, to, allowed) = (from.to_owned(), to.to_owned(), allowed_dirs.map(<[PathBuf]>::to_vec));
+        Box::pin(whole::on_blocking_thread(move || whole::copy(&from, &to, allowed.as_deref(), stopped)))
+    }
+
+    fn run_file<'a>(
+        &'a self,
+        file: &'a Path,
+        sql: String,
+        allowed_dirs: Option<&'a [PathBuf]>,
+        progress: Arc<Progress>,
+        stopped: Stopped,
+    ) -> DbFuture<'a, FileRan> {
+        let (file, allowed) = (file.to_owned(), allowed_dirs.map(<[PathBuf]>::to_vec));
+        Box::pin(whole::on_blocking_thread(move || whole::run(&file, sql, allowed.as_deref(), &progress, &stopped)))
+    }
 }
 
 impl Connection for SqliteConnection {
@@ -38,6 +60,10 @@ impl Connection for SqliteConnection {
 
     fn is_closed(&self) -> bool {
         SqliteConnection::is_closed(self)
+    }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(SqliteConnection::close(self))
     }
 
     fn canceller(&self) -> Arc<dyn Cancel> {
@@ -66,6 +92,18 @@ impl Connection for SqliteConnection {
 
     fn apply<'a>(&'a self, statements: &'a [String], gate: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>> {
         Box::pin(SqliteConnection::apply(self, statements, gate))
+    }
+
+    fn run_holding_literals<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, (ResultSet, Option<dbee_driver::HeldLiterals>)> {
+        Box::pin(SqliteConnection::run_holding_literals(self, sql, limits))
+    }
+
+    fn stream<'a>(&'a self, sql: &'a str, out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(SqliteConnection::stream(self, sql, out))
+    }
+
+    fn stream_literals<'a>(&'a self, sql: &'a str, out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(SqliteConnection::stream_literals(self, sql, out))
     }
 
     fn transaction(&self) -> BoxFuture<'_, TransactionState> {

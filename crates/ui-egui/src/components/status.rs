@@ -13,7 +13,14 @@
 //! security, the address (a file's path is first cut in the middle, and reads whole on hover),
 //! READ-ONLY; then the name is cut (whole on hover). SAVE CONNECTION, the activity and its button
 //! stay. The activity takes at most what is left once the block keeps a few letters: a job's name
-//! is cut with `…` past that, and its words read whole on hover.
+//! is cut with `…` past that, and its words read whole on hover; a transfer's object goes, then
+//! its share.
+//!
+//! A transfer (EXPORTING, IMPORTING) reads: its icon and word, its share (`12 OF 48`, `41%`), the
+//! object it works on as the engine names it, or the words of the step it is in (COMMITTING,
+//! CLEANING UP), its timer, then CANCEL. CANCEL is off while it commits, saying why on hover;
+//! once a cancel is under way, it becomes the grey fact STOPPING, which never blocks the window.
+//! Its word reads, on hover, the whole sentence the screen gives.
 //!
 //! A bar is a view: it takes what to show and says what was clicked ([`Shown`]); the screen tags
 //! what it drew and acts.
@@ -30,7 +37,7 @@ use super::icon::Icon;
 use super::tooltip::Hint;
 use crate::theme::size::{
     SLIM_BAR_H, STATUS_AFTER_BLOCK, STATUS_BLOCK_H, STATUS_BLOCK_PAD_X, STATUS_EDGE, STATUS_FACT_GAP, STATUS_GAP, STATUS_NAME_MAX, STATUS_PAD_X,
-    TRANSACTION_MARK,
+    TEXT_BUTTON_PAD_X, TRANSACTION_MARK,
 };
 use crate::theme::{Text, Tokens, Words, connection_color, on_connection_color, tokens};
 
@@ -97,14 +104,71 @@ pub enum Activity {
     Disconnected,
     /// A reconnect runs: the words at once, the timer once it has gone 300 ms (`None` before).
     Reconnecting { elapsed: Option<Duration> },
-    /// For M4 and the showcase.
-    Exporting { elapsed: Option<Duration> },
-    /// For M4 and the showcase.
-    Importing { elapsed: Option<Duration> },
+    /// A transfer that writes a file.
+    Exporting(Transfer),
+    /// A transfer that reads one.
+    Importing(Transfer),
     /// What runs, for `elapsed` so far, and whether it can be cancelled: CANCEL. The window shows
     /// a job only once it has gone 300 ms, so it always has its timer.
     Job { text: Words, elapsed: Duration, cancel: bool },
 }
+
+/// A transfer, as the footer says it: [`Activity::Exporting`] or [`Activity::Importing`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transfer {
+    /// How long it has run, once it has gone 300 ms (`None` before: no timer yet).
+    pub elapsed: Option<Duration>,
+    /// How far it is, when that is known.
+    pub share: Option<Share>,
+    /// What it works on now, as the engine names it (`public.orders`, a statement's first words),
+    /// drawn as written, while there is no `step`. A table's own transfer has none.
+    pub object: Option<String>,
+    /// The step it is in, worded in the object's place.
+    pub step: Option<Step>,
+    /// A cancel is under way: STOPPING in CANCEL's place until it ends.
+    pub stopping: bool,
+    /// The whole sentence its word reads on hover: `Exporting `shop` to `shop.dump` …`; none when
+    /// empty.
+    pub sentence: String,
+}
+
+/// How far a transfer is: items counted (`12 OF 48`) or a share of the whole (`41%`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Share {
+    Items {
+        done: u64,
+        total: u64,
+    },
+    /// From 0 to 1.
+    Part(f32),
+}
+
+impl Share {
+    /// Its words as written, before `label` puts them in capitals: `12 of 48`, `41%` (whole per
+    /// cents, rounded down, so it says 100% only when done).
+    pub fn words(&self) -> String {
+        match *self {
+            Share::Items { done, total } => format!("{done} of {total}"),
+            Share::Part(part) => {
+                let part = if part.is_finite() { part.clamp(0.0, 1.0) } else { 0.0 };
+                format!("{}%", (part * 100.0).floor() as u32)
+            }
+        }
+    }
+}
+
+pub use dbee_engine::transfers::Step;
+
+/// A transfer's step in the footer's words, before `label` puts them in capitals: committing
+/// (CANCEL off), cleaning up (CANCEL on).
+pub fn step_words(step: Step) -> &'static str {
+    if step == Step::Committing { "committing" } else { "cleaning up" }
+}
+
+/// CANCEL's hover while an import commits.
+pub const COMMITTING_IMPORT: &str = "Nearly done: the import is being committed.";
+/// The same while an export finishes its file.
+pub const COMMITTING_EXPORT: &str = "Nearly done: the export is being finished.";
 
 /// What a click in the bar asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +176,8 @@ pub enum Act {
     SaveConnection,
     Reconnect,
     Cancel,
+    /// A click on a transfer's word (EXPORTING, IMPORTING): show where it runs from.
+    ShowTransfer,
 }
 
 /// The bar as drawn: each part shown, and what a click asked for.
@@ -128,6 +194,11 @@ pub struct Shown {
     pub timer: Option<Response>,
     /// Its button: RECONNECT or CANCEL.
     pub button: Option<Response>,
+    /// A transfer's share, its object (or `committing`) and STOPPING, when drawn.
+    pub share: Option<Response>,
+    pub object: Option<Response>,
+    pub step: Option<Response>,
+    pub stopping: Option<Response>,
     pub act: Option<Act>,
 }
 
@@ -206,24 +277,21 @@ pub fn bar(ui: &mut Ui, connection: &Connection<'_>, facts: &Facts<'_>, activity
 
     // The activity, in the room left once the block keeps its fewest letters and SAVE CONNECTION
     // stays.
-    let mut shown_activity = None;
-    let mut timer = None;
-    let mut button = None;
+    let mut drawn_activity = None;
     let mut act = None;
     if let Some(activity) = activity {
         let fewest: String = connection.name.chars().take(NAME_KEEP).chain(['…']).collect();
         let fewest_w = Piece::new(ui, named(&fewest), "").width().min(name.width());
         let most = x - under.left() - used(&pieces, &[false; 4], fewest_w) - STATUS_GAP;
-        let (words, clock, b, a, left) = show_activity(ui, t, id, activity, x, most, mid);
-        shown_activity = Some(words);
-        timer = clock;
-        if let Some(b) = b {
-            if b.clicked() {
-                act = a;
-            }
-            button = Some(b);
+        let whole = x - under.left() - used(&pieces, &[false; 4], name.width()) - STATUS_GAP;
+        let drawn = show_activity(ui, t, id, activity, x, (whole, most), mid);
+        if drawn.button.as_ref().is_some_and(Response::clicked) {
+            act = drawn.asked;
+        } else if matches!(activity, Activity::Exporting(_) | Activity::Importing(_)) && drawn.words.as_ref().is_some_and(Response::clicked) {
+            act = Some(Act::ShowTransfer);
         }
-        x = left - STATUS_GAP;
+        x = drawn.left - STATUS_GAP;
+        drawn_activity = Some(drawn);
     }
     let room = x - under.left();
     // The facts give way one by one (a path is cut first), then the name is cut.
@@ -287,7 +355,8 @@ pub fn bar(ui: &mut Ui, connection: &Connection<'_>, facts: &Facts<'_>, activity
         }
         r
     });
-    Shown { connection: shown_connection, address, server, link, read_only, save, activity: shown_activity, timer, button, act }
+    let ActivityDrawn { words, timer, button, share, object, step, stopping, .. } = drawn_activity.unwrap_or_default();
+    Shown { connection: shown_connection, address, server, link, read_only, save, activity: words, timer, button, share, object, step, stopping, act }
 }
 
 /// Draws `piece` from `left`, centred on `mid`, in `colour`; it answers to hover as a label.
@@ -351,34 +420,48 @@ pub fn timer(elapsed: Duration) -> String {
     format!("{:02}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
-/// Draws `activity` ending at `right`, centred on `mid`: its words, its timer, its button and what a
-/// click on that asks for, and where it starts. A job wider than `most` has its name cut, and reads whole
-/// on hover.
-fn show_activity(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: Id,
-    activity: &Activity,
-    right: f32,
-    most: f32,
-    mid: f32,
-) -> (Response, Option<Response>, Option<Response>, Option<Act>, f32) {
-    // Each part, left to right: a mark, words, a timer, a button; with the gap before each. No
-    // timer yet takes no room.
+/// An activity as drawn: its words, its timer, its button and what a click on that asks for, a
+/// transfer's share, object and STOPPING, and where it starts.
+#[derive(Default)]
+struct ActivityDrawn {
+    words: Option<Response>,
+    timer: Option<Response>,
+    button: Option<Response>,
+    asked: Option<Act>,
+    share: Option<Response>,
+    object: Option<Response>,
+    step: Option<Response>,
+    stopping: Option<Response>,
+    left: f32,
+}
+
+/// Draws `activity` ending at `right`, centred on `mid`, in `room`: the most it may take with the
+/// connection's name whole, and once the name is cut to its fewest letters. A job wider than the
+/// second has its name cut, and reads whole on hover; a transfer leaves out its object, then its
+/// share, before the connection's name is cut.
+fn show_activity(ui: &mut Ui, t: &Tokens, id: Id, activity: &Activity, right: f32, room: (f32, f32), mid: f32) -> ActivityDrawn {
+    let (whole, most) = room;
+    // Each part, left to right: a mark, words, a timer, a fact, a button; with the gap before each.
+    // No timer yet takes no room.
     enum Part {
         Mark,
         Icon(Icon),
         Words(Piece, Color32),
         Timer(Piece),
-        Button(&'static str, Act),
+        /// A grey fact (a transfer's share, its object or step) and its tag's salt.
+        Fact(Piece, &'static str),
+        /// STOPPING in CANCEL's place: its words end where CANCEL's did, 10 in from the slot's end.
+        Stopping(Piece),
+        /// Its label, what a click asks for, and why it is off (`None`: on).
+        Button(&'static str, Act, Option<&'static str>),
     }
     fn width_of(ui: &Ui, part: &Part) -> f32 {
         match part {
             Part::Mark => TRANSACTION_MARK,
             Part::Icon(icon) => icon.size().x,
-            Part::Words(p, _) => p.width(),
-            Part::Timer(p) => p.width(),
-            Part::Button(label, _) => TextButton::new(label).width(ui),
+            Part::Words(p, _) | Part::Timer(p) | Part::Fact(p, _) => p.width(),
+            Part::Stopping(p) => p.width() + 2.0 * TEXT_BUTTON_PAD_X,
+            Part::Button(label, _, _) => TextButton::new(label).width(ui),
         }
     }
     fn total_of(ui: &Ui, parts: &[(f32, Part)]) -> f32 {
@@ -391,20 +474,56 @@ fn show_activity(
     let timed = |ui: &Ui, gap: f32, e: &Option<Duration>| e.map(|e| (gap, clock(ui, e)));
     let parts: Vec<(f32, Part)> = match activity {
         Activity::InTransaction => vec![(0.0, Part::Mark), (STATUS_GAP, words(ui, "In transaction", t.text))],
-        Activity::Disconnected => vec![(0.0, words(ui, "Disconnected", t.danger)), (STATUS_GAP, Part::Button("Reconnect", Act::Reconnect))],
+        Activity::Disconnected => vec![(0.0, words(ui, "Disconnected", t.danger)), (STATUS_GAP, Part::Button("Reconnect", Act::Reconnect, None))],
         Activity::Reconnecting { elapsed } => {
             [(0.0, words(ui, "Reconnecting", t.text_muted))].into_iter().chain(timed(ui, STATUS_FACT_GAP, elapsed)).collect()
         }
-        Activity::Exporting { elapsed } | Activity::Importing { elapsed } => {
-            let (icon, says) = if matches!(activity, Activity::Exporting { .. }) { (Icon::Export, "Exporting") } else { (Icon::Import, "Importing") };
-            [(0.0, Part::Icon(icon)), (STATUS_GAP, words(ui, says, t.text))].into_iter().chain(timed(ui, STATUS_GAP, elapsed)).collect()
+        Activity::Exporting(transfer) | Activity::Importing(transfer) => {
+            let export = matches!(activity, Activity::Exporting(_));
+            let (icon, says, committing) =
+                if export { (Icon::Export, "Exporting", COMMITTING_EXPORT) } else { (Icon::Import, "Importing", COMMITTING_IMPORT) };
+            // The icon, 8, the word, [8, the share], [12, the step's words or the object], 8 after
+            // the word or 12 after a fact, the timer, [12, CANCEL or STOPPING].
+            let parts = |share: bool, object: bool| {
+                let mut parts = vec![(0.0, Part::Icon(icon)), (STATUS_GAP, words(ui, says, t.text))];
+                if let Some(s) = transfer.share.filter(|_| share) {
+                    let w = s.words();
+                    parts.push((STATUS_GAP, Part::Fact(Piece::new(ui, Text::Label.job(&w, t.text_muted), w), "share")));
+                }
+                if object {
+                    match (transfer.step, transfer.object.as_deref()) {
+                        (Some(step), _) => {
+                            let fact = Piece::new(ui, Text::Label.job(step_words(step), t.text_muted), step_words(step));
+                            parts.push((STATUS_FACT_GAP, Part::Fact(fact, "step")));
+                        }
+                        (None, Some(thing)) => {
+                            let fact = Piece::new(ui, Text::Data.job_as_written(thing, t.text_muted), thing);
+                            parts.push((STATUS_FACT_GAP, Part::Fact(fact, "object")));
+                        }
+                        (None, None) => {}
+                    }
+                }
+                let after = if parts.len() > 2 { STATUS_FACT_GAP } else { STATUS_GAP };
+                parts.extend(timed(ui, after, &transfer.elapsed));
+                let end = match transfer.step {
+                    _ if transfer.stopping => Part::Stopping(Piece::new(ui, Text::Label.job("Stopping", t.text_muted), "Stopping")),
+                    Some(Step::Committing) => Part::Button("Cancel", Act::Cancel, Some(committing)),
+                    _ => Part::Button("Cancel", Act::Cancel, None),
+                };
+                parts.push((STATUS_FACT_GAP, end));
+                parts
+            };
+            match [(true, true), (true, false)].into_iter().map(|(share, object)| parts(share, object)).find(|p| total_of(ui, p) <= whole) {
+                Some(parts) => parts,
+                None => parts(false, false),
+            }
         }
         Activity::Job { text, elapsed, cancel } => {
             let job = |words: &Words| {
                 let mut parts = vec![(0.0, Part::Words(Piece::new(ui, words.caps_job(t.text_muted), text.to_string()), t.text_muted))];
                 parts.push((STATUS_FACT_GAP, clock(ui, *elapsed)));
                 if *cancel {
-                    parts.push((STATUS_FACT_GAP, Part::Button("Cancel", Act::Cancel)));
+                    parts.push((STATUS_FACT_GAP, Part::Button("Cancel", Act::Cancel, None)));
                 }
                 parts
             };
@@ -426,10 +545,7 @@ fn show_activity(
     let total = total_of(ui, &parts);
     let left = right - total;
     let mut x = left;
-    let mut said = None;
-    let mut clocked = None;
-    let mut button = None;
-    let mut asked = None;
+    let mut drawn = ActivityDrawn { left, ..ActivityDrawn::default() };
     for (gap, part) in parts {
         x += gap;
         let w = width_of(ui, &part);
@@ -439,21 +555,40 @@ fn show_activity(
                 ui.painter().rect_filled(mark, CornerRadius::ZERO, t.staged_strong);
             }
             Part::Icon(icon) => icon.paint(ui.painter(), pos2(x + w / 2.0, mid), t.text),
-            Part::Words(p, c) => said = Some(piece(ui, id.with("activity"), &p, pos2(x, mid), c)),
-            Part::Timer(p) => clocked = Some(piece(ui, id.with("timer"), &p, pos2(x, mid), t.text_muted)),
-            Part::Button(label, a) => {
-                button = Some(ui.put(Rect::from_min_size(pos2(x, mid - STATUS_BLOCK_H / 2.0), vec2(w, STATUS_BLOCK_H)), TextButton::new(label)));
-                asked = Some(a);
+            Part::Words(p, c) => drawn.words = Some(piece(ui, id.with("activity"), &p, pos2(x, mid), c)),
+            Part::Timer(p) => drawn.timer = Some(piece(ui, id.with("timer"), &p, pos2(x, mid), t.text_muted)),
+            Part::Fact(p, salt) => {
+                let r = Some(piece(ui, id.with(salt), &p, pos2(x, mid), t.text_muted));
+                match salt {
+                    "share" => drawn.share = r,
+                    "step" => drawn.step = r,
+                    _ => drawn.object = r,
+                }
+            }
+            Part::Stopping(p) => drawn.stopping = Some(piece(ui, id.with("stopping"), &p, pos2(x + TEXT_BUTTON_PAD_X, mid), t.text_muted)),
+            Part::Button(label, a, off) => {
+                let at = Rect::from_min_size(pos2(x, mid - STATUS_BLOCK_H / 2.0), vec2(w, STATUS_BLOCK_H));
+                let r = ui.add_enabled_ui(off.is_none(), |ui| ui.put(at, TextButton::new(label))).inner;
+                drawn.button = Some(match off {
+                    Some(why) => r.hint_disabled(why),
+                    None => r,
+                });
+                drawn.asked = Some(a);
             }
         }
         x += w;
     }
-    let said = said.unwrap_or_else(|| ui.interact(Rect::NOTHING, id.with("activity"), Sense::hover()));
-    let said = match activity {
+    let said = drawn.words.take().unwrap_or_else(|| ui.interact(Rect::NOTHING, id.with("activity"), Sense::hover()));
+    drawn.words = Some(match activity {
         Activity::Job { text, .. } if cut => said.hint(text.to_string()),
+        Activity::Exporting(transfer) | Activity::Importing(transfer) => {
+            // The word takes you to the tab the transfer runs from.
+            let said = said.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if transfer.sentence.is_empty() { said } else { said.hint(transfer.sentence.clone()) }
+        }
         _ => said,
-    };
-    (said, clocked, button, asked, left)
+    });
+    drawn
 }
 
 #[cfg(test)]
@@ -542,15 +677,24 @@ mod tests {
         // transaction: an 8 px `staged_strong` square, 8, the words in `text`. Disconnected: the
         // words in `danger`, 8, RECONNECT (`button/text`). Reconnecting: the words in `text_muted`,
         // 12, the timer in `data`. Exporting and importing: the icon and the words in `text`, 8
-        // apart, 8, the timer. A job: the words in `text_muted`, 12, the timer, 12, CANCEL.
+        // apart, 8, the timer, 12, CANCEL. A job: the words in `text_muted`, 12, the timer, 12,
+        // CANCEL.
         let s = Duration::from_millis;
         for (theme, t) in both() {
             let rows: Vec<(Activity, Vec<(&str, Color32)>, Vec<f32>)> = vec![
                 (Activity::InTransaction, vec![("IN TRANSACTION", t.text)], vec![]),
                 (Activity::Disconnected, vec![("DISCONNECTED", t.danger), ("RECONNECT", t.text)], vec![8.0 + 10.0]),
                 (Activity::Reconnecting { elapsed: Some(s(4100)) }, vec![("RECONNECTING", t.text_muted), ("00:04.1", t.text_muted)], vec![12.0]),
-                (Activity::Exporting { elapsed: Some(s(12_400)) }, vec![("EXPORTING", t.text), ("00:12.4", t.text_muted)], vec![8.0]),
-                (Activity::Importing { elapsed: Some(s(3900)) }, vec![("IMPORTING", t.text), ("00:03.9", t.text_muted)], vec![8.0]),
+                (
+                    Activity::Exporting(Transfer { elapsed: Some(s(12_400)), ..Transfer::default() }),
+                    vec![("EXPORTING", t.text), ("00:12.4", t.text_muted), ("CANCEL", t.text)],
+                    vec![8.0, 12.0 + 10.0],
+                ),
+                (
+                    Activity::Importing(Transfer { elapsed: Some(s(3900)), ..Transfer::default() }),
+                    vec![("IMPORTING", t.text), ("00:03.9", t.text_muted), ("CANCEL", t.text)],
+                    vec![8.0, 12.0 + 10.0],
+                ),
                 (
                     Activity::Job { text: Words::from("Counting rows"), elapsed: s(1200), cancel: true },
                     vec![("COUNTING ROWS", t.text_muted), ("00:01.2", t.text_muted), ("CANCEL", t.text)],
@@ -580,7 +724,7 @@ mod tests {
                         let mark = Rect::from_center_size(pos2(first.left() - 8.0 - 4.0, mid), egui::Vec2::splat(8.0));
                         assert!(fills_in(&shapes, at).contains(&(mark, t.staged_strong)), "{at_}: the mark {mark:?}");
                     }
-                    Activity::Exporting { .. } | Activity::Importing { .. } => {
+                    Activity::Exporting(_) | Activity::Importing(_) => {
                         let icon = Rect::from_min_max(pos2(first.left() - 8.0 - 10.0, mid - 4.5), pos2(first.left() - 8.0, mid + 4.5));
                         let (colours, bounds) = icon_in(&shapes, icon.expand(1.0));
                         assert_eq!(colours, [t.text], "{at_}: the icon in text, at {icon:?}");
@@ -903,6 +1047,209 @@ mod tests {
         let (shapes, _) = drawn(Theme::Light, made, facts, None);
         let words: Vec<String> = texts(&shapes).into_iter().map(|(w, _, _)| w).collect();
         assert_eq!(words, ["postgres@pg14.internal/Shop", "PostgreSQL 14.24"], "as written");
+    }
+
+    /// A transfer: `share`, `object` and `stage`, 72.4 s in, with its sentence.
+    fn transfer(share: Option<Share>, object: Option<&str>, step: Option<Step>, stopping: bool) -> Transfer {
+        Transfer {
+            elapsed: Some(Duration::from_millis(72_400)),
+            share,
+            object: object.map(str::to_owned),
+            step,
+            stopping,
+            sentence: "Exporting `shop` to `shop.dump` with `pg_dump` 18.7: `public.orders`, 12 of 48.".into(),
+        }
+    }
+
+    #[test]
+    fn a_transfer_says_its_parts_in_order() {
+        // The icon, 8, the word in `text`, 8, the share in `label` `text_muted`, 12, the object
+        // in `data` `text_muted` as written, 12, the timer, 12, CANCEL ending 12 from the bar's
+        // end (its words 10 inside it). Items counted read `12 OF 48`; a share `41%`, rounded down.
+        for (theme, t) in both() {
+            for (activity, says, share) in [
+                (
+                    Activity::Exporting(transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.Orders"), None, false)),
+                    "EXPORTING",
+                    "12 OF 48",
+                ),
+                (Activity::Importing(transfer(Some(Share::Part(0.416)), Some("public.Orders"), None, false)), "IMPORTING", "41%"),
+            ] {
+                let at_ = format!("{theme:?} {says}");
+                let (shapes, at) =
+                    drawn(theme, Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, Facts::default(), Some(activity));
+                let parts = [(says, t.text), (share, t.text_muted), ("public.Orders", t.text_muted), ("01:12.4", t.text_muted), ("CANCEL", t.text)];
+                let drawn: Vec<(Rect, Color32)> = parts.iter().map(|(w, _)| word(&shapes, w)).collect();
+                for ((w, colour), (_, c)) in parts.iter().zip(&drawn) {
+                    assert_eq!(c, colour, "{at_}: `{w}`'s colour");
+                }
+                // A `label` text's box takes the letter spacing after its last letter (0.6) too.
+                for (k, gap) in [8.0 - 0.6, 12.0 - 0.6, 12.0, 12.0 + 10.0].iter().enumerate() {
+                    assert!(close(drawn[k + 1].0.left() - drawn[k].0.right(), *gap), "{at_}: {gap} after part {k}: {drawn:?}");
+                }
+                assert!(close(at.right() - drawn[4].0.right(), 22.0), "{at_}: CANCEL at the end: {drawn:?}");
+                let icon = Rect::from_min_max(pos2(drawn[0].0.left() - 18.0, at.top()), pos2(drawn[0].0.left() - 8.0, at.bottom()));
+                assert_eq!(icon_in(&shapes, icon).0, [t.text], "{at_}: the icon 8 before the word");
+            }
+        }
+        assert_eq!(Share::Part(0.999).words(), "99%");
+        assert_eq!(Share::Part(f32::NAN).words(), "0%");
+        assert_eq!(Share::Part(1.0).words(), "100%");
+    }
+
+    /// The texts a bar `width` wide draws with `activity` and the facts of a server connection.
+    fn transfer_texts(width: f32, activity: &Activity) -> Vec<String> {
+        let address = Address::Server("postgres@pg14:5432/dbee".into());
+        let facts = Facts { address: Some(&address), server: Some("PostgreSQL 14.24"), ..Facts::default() };
+        let shapes = painted_in(vec2(1200.0, 100.0), Theme::Light, |ui| {
+            ui.allocate_ui(vec2(width, SLIM_BAR_H), |ui| {
+                bar(ui, &Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, &facts, Some(activity), |_| {});
+            });
+        });
+        texts(&shapes).into_iter().map(|(w, _, _)| w).collect()
+    }
+
+    #[test]
+    fn a_narrow_footer_loses_the_facts_then_the_object_then_the_share() {
+        let activity = Activity::Exporting(transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.customer_orders"), None, false));
+        let mut gone: Vec<&str> = Vec::new();
+        for width in (240..=1100).rev().step_by(10) {
+            let seen = transfer_texts(width as f32, &activity);
+            for w in ["EXPORTING", "01:12.4", "CANCEL"] {
+                assert!(seen.iter().any(|s| s == w), "{width}: `{w}` stays: {seen:?}");
+            }
+            for w in ["PostgreSQL 14.24", "postgres@pg14:5432/dbee", "public.customer_orders", "12 OF 48"] {
+                if !seen.iter().any(|s| s == w) && !gone.contains(&w) {
+                    gone.push(w);
+                }
+            }
+        }
+        assert_eq!(gone, ["PostgreSQL 14.24", "postgres@pg14:5432/dbee", "public.customer_orders", "12 OF 48"], "in that order");
+        // The app's smallest window: the sidebar's 260 is the footer's too, so 640 wide.
+        let seen = transfer_texts(640.0, &activity);
+        assert!(seen.iter().any(|s| s == "12 OF 48") && seen.iter().any(|s| s == "public.customer_orders"), "both fit at 640: {seen:?}");
+    }
+
+    #[test]
+    fn a_long_object_gives_way_before_the_name_is_cut() {
+        let activity = Activity::Exporting(transfer(Some(Share::Part(0.41)), Some("select o.id, c.name from shop.orders o"), None, false));
+        let seen = transfer_texts(640.0, &activity);
+        assert!(seen.iter().any(|w| w == "SHOP LIVE"), "the name whole: {seen:?}");
+        assert!(seen.iter().all(|w| !w.starts_with("select")), "the statement gave way: {seen:?}");
+        assert!(seen.iter().any(|w| w == "41%"), "the share stays while it fits: {seen:?}");
+    }
+
+    /// What a bar with a transfer showed: whether its button is on, whether STOPPING takes a
+    /// click, whether the object is drawn, and what a click asked for.
+    #[derive(Default)]
+    struct Seen {
+        act: Option<Act>,
+        button: Option<bool>,
+        stopping_clicks: Option<bool>,
+        object: bool,
+        step: bool,
+    }
+
+    fn transfer_harness(activity: Activity) -> egui_kittest::Harness<'static, Seen> {
+        let mut h = crate::components::harness_in(vec2(W + 40.0, 200.0), Theme::Light, Seen::default(), move |ui, seen| {
+            ui.add_space(ROOM);
+            ui.allocate_ui(vec2(W, SLIM_BAR_H), |ui| {
+                let shown =
+                    bar(ui, &Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, &Facts::default(), Some(&activity), |_| {});
+                if shown.act.is_some() {
+                    seen.act = shown.act;
+                }
+                seen.button = shown.button.as_ref().map(Response::enabled);
+                seen.stopping_clicks = shown.stopping.as_ref().map(|r| r.sense.senses_click());
+                seen.object = shown.object.is_some();
+                seen.step = shown.step.is_some();
+            });
+        });
+        h.run_steps(2);
+        h
+    }
+
+    #[test]
+    fn each_step_has_its_words_and_its_cancel() {
+        // The step's words in `label` `text_muted` where the object goes (the object not drawn);
+        // CANCEL off while committing, on while cleaning up.
+        let red = || Connection { name: "Shop live", colour: ConnectionColor::Red, own: true };
+        let t = crate::theme::LIGHT;
+        for (step, words, cancel) in [(Step::Committing, "COMMITTING", false), (Step::Cleaning, "CLEANING UP", true)] {
+            let activity = Activity::Importing(transfer(Some(Share::Part(0.9)), Some("public.orders"), Some(step), false));
+            let (shapes, _) = drawn(Theme::Light, red(), Facts::default(), Some(activity.clone()));
+            let (_, c) = word(&shapes, words);
+            assert_eq!(c, t.text_muted, "{step:?}: its words, grey");
+            assert!(texts(&shapes).iter().all(|(w, _, _)| w != "public.orders"), "{step:?}: no object beside a step");
+            let mut h = transfer_harness(activity);
+            assert!(h.state().step && !h.state().object, "{step:?}: drawn as the step");
+            assert_eq!(h.state().button, Some(cancel), "{step:?}: CANCEL");
+            match cancel {
+                false => {
+                    assert_eq!(word(&shapes, "CANCEL").1, t.text_faint, "{step:?}: CANCEL off");
+                    h.get_by_label("Cancel").click();
+                    h.run_steps(2);
+                    assert_eq!(h.state().act, None, "{step:?}: a click asks nothing");
+                    h.get_by_label("Cancel").hover();
+                    h.run_steps(3);
+                    assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == COMMITTING_IMPORT), "{step:?}: why, on hover");
+                }
+                true => {
+                    h.get_by_label("Cancel").click();
+                    h.run_steps(2);
+                    assert_eq!(h.state().act, Some(Act::Cancel), "{step:?}: a click cancels");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_object_that_reads_committing_stays_an_object() {
+        let activity = Activity::Importing(transfer(Some(Share::Part(0.5)), Some("committing"), None, false));
+        let (shapes, _) =
+            drawn(Theme::Light, Connection { name: "Shop live", colour: ConnectionColor::Red, own: true }, Facts::default(), Some(activity.clone()));
+        word(&shapes, "committing");
+        assert!(texts(&shapes).iter().all(|(w, _, _)| w != "COMMITTING"), "as written, in data, not a step's caps");
+        assert_eq!(word(&shapes, "CANCEL").1, crate::theme::LIGHT.text, "CANCEL on");
+        let h = transfer_harness(activity);
+        assert!(h.state().object && !h.state().step, "tagged as the object");
+    }
+
+    #[test]
+    fn stopping_takes_cancels_place_and_never_blocks() {
+        let red = || Connection { name: "Shop live", colour: ConnectionColor::Red, own: true };
+        let stopping = Activity::Importing(transfer(None, Some("public.orders"), None, true));
+        let (shapes, at) = drawn(Theme::Light, red(), Facts::default(), Some(stopping.clone()));
+        let (stop, c) = word(&shapes, "STOPPING");
+        assert_eq!(c, crate::theme::LIGHT.text_muted, "a grey fact");
+        assert!(texts(&shapes).iter().all(|(w, _, _)| w != "CANCEL"), "no CANCEL");
+        // Its words end where CANCEL's did.
+        let running = Activity::Importing(transfer(None, Some("public.orders"), None, false));
+        let (before, _) = drawn(Theme::Light, red(), Facts::default(), Some(running));
+        let (cancel, _) = word(&before, "CANCEL");
+        // Within a point: CANCEL's button is a whole number of points wide, its words centred.
+        assert!((stop.right() - cancel.right()).abs() <= 1.0, "STOPPING {stop:?} ends where CANCEL {cancel:?} did");
+        let (clock, _) = word(&shapes, "01:12.4");
+        assert!(close(stop.left() - clock.right(), 12.0 + 10.0), "22 after the timer: {clock:?} {stop:?}");
+        assert!(stop.right() <= at.right() - 12.0, "inside the bar's inset: {stop:?}");
+        let h = transfer_harness(stopping);
+        assert_eq!(h.state().button, None, "no button");
+        assert_eq!(h.state().stopping_clicks, Some(false), "STOPPING takes no click: nothing waits on it");
+        // A cancel while it cleans up: the step's words, then STOPPING.
+        let cleaning = transfer(None, None, Some(Step::Cleaning), true);
+        let (shapes, _) = drawn(Theme::Light, red(), Facts::default(), Some(Activity::Importing(cleaning)));
+        word(&shapes, "CLEANING UP");
+        word(&shapes, "STOPPING");
+    }
+
+    #[test]
+    fn a_transfers_word_reads_its_sentence_on_hover() {
+        let t = transfer(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), None, false);
+        let sentence = t.sentence.clone();
+        let mut h = transfer_harness(Activity::Exporting(t));
+        h.get_by_label("Exporting").hover();
+        h.run_steps(3);
+        assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| *w == sentence), "the whole sentence on hover");
     }
 
     #[test]

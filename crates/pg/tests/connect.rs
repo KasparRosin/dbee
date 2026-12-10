@@ -127,6 +127,7 @@ async fn read_only_refuses_writes() {
         assert!(c.info().read_only);
         assert_eq!(scalar(&c, "SHOW default_transaction_read_only").await.as_deref(), Some("on"));
         let name = unique("t_ro");
+        let _drop = dbee_testkit::DropAtEnd::table(s, &format!("scratch.{name}"));
         let e = query::run_untyped(&c, &format!("CREATE TABLE scratch.{name} (a int)"), QUERY_LIMITS).await.unwrap_err();
         // Safety net: if the table was created after all, drop it.
         let rw = open(&config(s, SslMode::Prefer), db).await;

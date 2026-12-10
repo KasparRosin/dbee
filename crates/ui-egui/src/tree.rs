@@ -30,29 +30,43 @@
 //! the workspace says can't run ([`MenuState`]) is greyed, with `<Label>: not now, <why>` on
 //! hover, and a click on it runs nothing. The right-click changes neither the selection nor what
 //! is open; the row keeps the `hover` ground while its menu is open, and the menu closes when its
-//! row is no longer drawn. Schema rows, the system group and column rows have no menu.
+//! row is no longer drawn. The export and import items follow a separator: Export… and Import… (off on
+//! a view or a foreign table, with the engine's reason: "orders_v is a view."). A user schema's row has its own menu: Export tables… (off
+//! with no tables) and Import as new table…, and where schemas are databases (MySQL, MariaDB) a
+//! separator and Export database…, Import database…. Each runs its command menu-style
+//! (`dialog: true`). The export and import items say why they are off in a plain sentence alone on hover. The row
+//! a transfer was started from shows the spinner, and its menu reads Cancel export (or Cancel
+//! import) in place of the entry that started it ([`RowTransfer`]). The system group, system
+//! schemas and column rows have no menu, and a system table's menu has none of the export and import items.
 //!
 //! **Keys.** Enter on a table row that has the keyboard opens it, as a double-click does (and
 //! selects it); Space stays a click (select). Ctrl+C copies a table's name ([`take_keys`], before
 //! the shortcuts): the open menu's row while a menu is open, else the table row that has the
 //! keyboard. Anywhere else Ctrl+C is the shortcuts' (the grid's copy), and Ctrl+Shift+C always is.
 //! A click on a table, schema or system group row gives it the keyboard, and it shows the focus
-//! box Tab gives it (unlike a pointer's focus elsewhere) while it keeps the keyboard.
-//! No key opens a row's menu yet.
+//! box Tab gives it (unlike a pointer's focus elsewhere) while it keeps the keyboard. Tab and
+//! Shift+Tab walk the rows (a table row, then its chevron), and the row they land on comes whole
+//! into view.
+//! Shift+F10 on a table or user schema row that has the keyboard opens its menu under the row,
+//! its first item that is on taking the keyboard; Tab and the arrows move in it, Enter or Space
+//! chooses, Escape closes it. (The keyboard's menu key reaches no egui window: egui has no key
+//! for it.)
 //!
 //! **Speed.** A catalog can hold thousands of tables, and the tree must stay within a frame. The
 //! rows are built once per catalog, filter and open/closed state ([`Tree`] caches them, keyed by
 //! the catalog's identity, so a refresh rebuilds them), and the lowercased names the filter
-//! compares once per catalog. A frame draws only the rows in view; the table and schema rows out
-//! of view are listed for automation with their place ([`Tags::tag_out_of_view`]), and the tree
-//! scrolls to one when a click waits for it.
+//! compares once per catalog. A frame draws only the rows in view (and one past each edge, for
+//! Tab); the table and schema rows out of view are listed for automation with their place
+//! ([`Tags::tag_out_of_view`]), and the tree scrolls to one when a click waits for it.
 //!
 //! Automation ids: `tree-filter`, `tree-refresh`, `tree-system`, `tree-schema-<schema>`,
 //! `tree-table-<schema>.<table>` (value: its kind), `tree-expand-<schema>.<table>` (its chevron;
 //! out of view too, like the table rows) and `tree-column-<schema>.<table>.<column>` (value:
 //! `{type, key}`, `key` being `primary`, `foreign` or null; drawn rows only); while a row's menu is
-//! open, `tree-menu-open`, `tree-menu-new-query` and `tree-menu-copy-name` (value
-//! `{label, shortcut, why?}`); `tree-count` (the count's words as written: `516 tables`,
+//! open, `tree-menu-open`, `tree-menu-new-query`, `tree-menu-copy-name`, `tree-menu-export`,
+//! `tree-menu-import`, `tree-menu-export-tables`, `tree-menu-import-new-table`,
+//! `tree-menu-export-database`, `tree-menu-import-database` and `tree-menu-cancel-transfer`
+//! (value `{label, shortcut, why?}`); `tree-count` (the count's words as written: `516 tables`,
 //! `3 of 516 tables`, `0 tables`, `Loading`) and, when the catalog has nothing to show, `tree-empty` (its
 //! sentence).
 //!
@@ -99,6 +113,20 @@ pub enum TreeAct {
     CopyName(TableRef),
     /// The refresh button was clicked.
     Refresh,
+    /// Export… chosen in a table's menu: the export dialog for it.
+    Export(TableRef),
+    /// Import… chosen in a table's menu: the import of a file into it.
+    Import(TableRef),
+    /// Export tables… chosen in a schema's menu: the dialog for several of its tables.
+    ExportTables(String),
+    /// Import as new table… chosen in a schema's menu.
+    ImportNewTable(String),
+    /// Export database… chosen in a MySQL / MariaDB schema's menu (the schema is the database).
+    ExportDatabase(String),
+    /// Import database… chosen in a MySQL / MariaDB schema's menu.
+    ImportDatabase(String),
+    /// Cancel export (`true`) or Cancel import chosen in the menu of the row a transfer runs from.
+    CancelTransfer(bool),
 }
 
 /// What the refresh button can do now.
@@ -112,13 +140,40 @@ pub enum Refresh {
     Disabled(String),
 }
 
-/// Why each item of a table row's menu can't run now; `None` runs. Set by the workspace while a
-/// menu is open ([`Tree::menu_open`]).
+/// Why each item of a row's menu can't run now; `None` runs. Set by the workspace while a menu is
+/// open ([`Tree::menu_open`]). Their reasons are plain sentences, shown alone on hover; the tree
+/// adds those of the row itself (a view, a schema with no tables).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuState {
     pub open: Option<String>,
     pub new_query: Option<String>,
     pub copy_name: Option<String>,
+    pub export: Option<String>,
+    pub import: Option<String>,
+    pub export_tables: Option<String>,
+    pub import_new_table: Option<String>,
+    pub export_database: Option<String>,
+    pub import_database: Option<String>,
+    /// The schema rows are databases (MySQL, MariaDB): their menu has the database pair.
+    pub databases: bool,
+}
+
+/// The row a transfer started from the tree runs from: its icon slot shows the spinner, and its
+/// menu reads Cancel export / Cancel import in place of the entry that started it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowTransfer {
+    /// An export (else an import).
+    pub export: bool,
+    /// A MySQL or MariaDB database's (its schema row), not the schema's tables.
+    pub database: bool,
+    pub row: MenuRow,
+}
+
+/// A row with a menu: a table's (view's) or a user schema's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuRow {
+    Table(TableRef),
+    Schema(String),
 }
 
 /// The tree's state: the filter, what is open, the selection, and the rows built for them.
@@ -130,8 +185,13 @@ pub struct Tree {
     pub refresh: Refresh,
     /// What the menu's items can do; set by the workspace while a menu is open.
     pub menu: MenuState,
-    /// The table whose menu showed in the last frame.
-    menu_row: Option<TableRef>,
+    /// The transfer started from a row, while it runs; set by the workspace before each frame.
+    pub transfer: Option<RowTransfer>,
+    /// The row whose menu showed in the last frame.
+    menu_row: Option<MenuRow>,
+    /// The row whose menu Shift+F10 opened while it stays open, and whether its first item that
+    /// is on still waits for the keyboard.
+    menu_keys: Option<(MenuRow, bool)>,
     /// The table row that had the keyboard when the tree was last drawn, and its widget id.
     focused: Option<(egui::Id, TableRef)>,
     /// The row a click last gave the keyboard: it shows the focus box while it keeps it.
@@ -503,7 +563,14 @@ pub fn show(
     let selected = tree.selected.clone();
     let pending = tags.scroll_pending().map(str::to_owned);
     let fresh = !tree.drawn;
-    let mut menu = Menu { state: tree.menu.clone(), last: tree.menu_row.take(), now: None, acts: Vec::new() };
+    let mut menu = Menu {
+        state: tree.menu.clone(),
+        transfer: tree.transfer.clone(),
+        last: tree.menu_row.take(),
+        now: None,
+        acts: Vec::new(),
+        keys: tree.menu_keys.take(),
+    };
     tree.focused = None;
     let mut focused = None;
     let mut clicked = tree.clicked;
@@ -542,7 +609,9 @@ pub fn show(
         let frame = ui.max_rect();
         let height = TREE_ROW_H * rows.list.len() as f32;
         ui.set_min_height(height);
-        let first = (viewport.min.y / TREE_ROW_H).floor().max(0.0) as usize;
+        // One row past each edge of the view is drawn too, out of sight: Tab and Shift+Tab land on
+        // it, and it then comes into view.
+        let first = ((viewport.min.y / TREE_ROW_H).floor().max(0.0) as usize).saturating_sub(1);
         let last = ((viewport.max.y / TREE_ROW_H).ceil().max(0.0) as usize).saturating_add(1);
         for (i, ((row, id), expander)) in rows.list.iter().zip(&rows.ids).zip(&rows.expanders).enumerate() {
             let rect = Rect::from_min_size(pos2(frame.left(), frame.top() + TREE_ROW_H * i as f32), vec2(frame.width(), TREE_ROW_H));
@@ -578,6 +647,7 @@ pub fn show(
     });
     tree.drawn = true;
     tree.menu_row = menu.now;
+    tree.menu_keys = menu.keys;
     tree.focused = focused;
     tree.clicked = clicked;
     acts.extend(menu.acts);
@@ -617,42 +687,206 @@ fn level(row: Row) -> usize {
     }
 }
 
-/// A table row's menu across a frame's rows: what its items can do, the table whose menu showed in
-/// the last frame and in this one, and what was chosen.
+/// A row's menu across a frame's rows: what its items can do, the transfer started from a row,
+/// the row whose menu showed in the last frame and in this one, what was chosen, and the row
+/// whose menu Shift+F10 opened while it stays open, with whether its first item that is on still
+/// waits for the keyboard (a menu's first frame is a sizing pass, where none is on).
 struct Menu {
     state: MenuState,
-    last: Option<TableRef>,
-    now: Option<TableRef>,
+    transfer: Option<RowTransfer>,
+    last: Option<MenuRow>,
+    now: Option<MenuRow>,
     acts: Vec<TreeAct>,
+    keys: Option<(MenuRow, bool)>,
+}
+
+/// One menu item: its id, label, keys, why it is off (`None`: on) and what it does. Today's items
+/// say `<Label>: not now, <why>` on hover; the export and import items' (`plain`) their reason alone.
+struct MenuItem<'a> {
+    id: &'static str,
+    label: &'static str,
+    keys: Option<&'static str>,
+    why: Option<&'a str>,
+    plain: bool,
+    act: TreeAct,
+}
+
+/// Draws `item` and tags it, giving it the keyboard when `first` asks and it is on (`first` is
+/// then done); its act when clicked.
+fn menu_item(ui: &mut egui::Ui, item: MenuItem<'_>, tags: &mut Tags, first: &mut bool) -> Option<TreeAct> {
+    let MenuItem { id, label, keys, why, plain, act } = item;
+    let mut drawn = Item::new(label);
+    if let Some(keys) = keys {
+        drawn = drawn.shortcut(keys);
+    }
+    let mut r = ui.add_enabled(why.is_none(), drawn);
+    let mut value = json!({ "label": label, "shortcut": keys });
+    if let Some(why) = why {
+        r = r.hint_disabled(if plain { why.to_owned() } else { format!("{label}: not now, {why}") });
+        value["why"] = json!(why);
+    }
+    if *first && r.enabled() {
+        r.request_focus();
+        *first = false;
+    }
+    // A menu's first frame reads every widget as disabled: tag what the code knows.
+    tags.tag_value_as(id, &r, value, why.is_none());
+    if r.clicked() {
+        ui.close();
+        return Some(act);
+    }
+    None
+}
+
+/// Today's item: `keys`, and `<Label>: not now, <why>` on hover.
+fn old<'a>(id: &'static str, label: &'static str, keys: &'static str, why: Option<&'a String>, act: TreeAct) -> MenuItem<'a> {
+    MenuItem { id, label, keys: Some(keys), why: why.map(String::as_str), plain: false, act }
+}
+
+/// An export or import item, `plain`.
+fn m4_item<'a>(id: &'static str, label: &'static str, why: Option<&'a str>, act: TreeAct) -> MenuItem<'a> {
+    MenuItem { id, label, keys: None, why, plain: true, act }
 }
 
 impl Menu {
-    /// The menu of `table`'s row, attached to its response `r`, when it is open.
-    fn show(&mut self, r: &Response, table: &TableRef, tags: &mut Tags) {
+    /// Shift+F10 on row `row` (its response `r`) while it has the keyboard opens its menu, for
+    /// the keys. Whether the keys opened the menu of `row` (it then stands under the row, not at
+    /// the pointer), and whether its first item that is on waits for the keyboard.
+    fn by_keys(&mut self, r: &Response, row: &MenuRow) -> (bool, bool) {
+        let keys = r.ctx.memory(|m| m.has_focus(r.id));
+        if keys && r.ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, egui::Key::F10)) {
+            egui::Popup::open_id(&r.ctx, egui::Popup::default_response_id(r));
+            self.keys = Some((row.clone(), true));
+        }
+        match &self.keys {
+            Some((k, waits)) if k == row => (true, *waits),
+            _ => (false, false),
+        }
+    }
+
+    /// After `row`'s menu: what the keys opened stays while the menu shows, its first item
+    /// waiting while `first` still does.
+    fn keys_done(&mut self, row: &MenuRow, first: bool, shown: bool) {
+        if self.keys.as_ref().is_some_and(|(k, _)| k == row) {
+            self.keys = shown.then(|| (row.clone(), first));
+        }
+    }
+
+    /// The Cancel export / Cancel import item when the transfer runs from `row`.
+    fn cancel_on(&self, row: &MenuRow) -> Option<MenuItem<'static>> {
+        let t = self.transfer.as_ref().filter(|t| t.row == *row)?;
+        let label = if t.export { "Cancel export" } else { "Cancel import" };
+        Some(m4_item("tree-menu-cancel-transfer", label, None, TreeAct::CancelTransfer(t.export)))
+    }
+
+    /// The menu of `info`'s row, attached to its response `r`, when it is open. A system table's
+    /// has none of the export and import items; Import… is off on what takes no rows, as the
+    /// engine says.
+    fn show(&mut self, r: &Response, info: &TableInfo, system: bool, tags: &mut Tags) {
+        let table = &info.table;
+        let row = MenuRow::Table(table.clone());
+        let (keyed, mut first) = self.by_keys(r, &row);
+        let cancel = self.cancel_on(&row);
         let state = &self.state;
+        let no_rows = crate::transfers::no_rows(info);
         let mut chosen = None;
-        let shown = egui::Popup::context_menu(r).style(menu::style(&r.ctx)).show(|ui| {
-            let mut item = |ui: &mut egui::Ui, id: &str, label: &str, keys: &str, why: Option<&String>, act: TreeAct| {
-                let mut r = ui.add_enabled(why.is_none(), Item::new(label).shortcut(keys));
-                let mut value = json!({ "label": label, "shortcut": keys });
-                if let Some(why) = why {
-                    r = r.hint_disabled(format!("{label}: not now, {why}"));
-                    value["why"] = json!(why);
-                }
-                // A menu's first frame reads every widget as disabled: tag what the code knows.
-                tags.tag_value_as(id, &r, value, why.is_none());
-                if r.clicked() {
+        let popup = egui::Popup::context_menu(r).style(menu::style(&r.ctx));
+        let popup = if keyed { popup.anchor(r.rect) } else { popup };
+        let shown = popup.show(|ui| {
+            let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
+                if let Some(act) = menu_item(ui, item, tags, &mut first) {
                     chosen = Some(act);
-                    ui.close();
                 }
             };
-            item(ui, "tree-menu-open", "Open", "Enter", state.open.as_ref(), TreeAct::Open(table.clone()));
-            item(ui, "tree-menu-new-query", "New query", "Ctrl+T", state.new_query.as_ref(), TreeAct::NewQuery(table.clone()));
+            add(ui, old("tree-menu-open", "Open", "Enter", state.open.as_ref(), TreeAct::Open(table.clone())));
+            add(ui, old("tree-menu-new-query", "New query", "Ctrl+T", state.new_query.as_ref(), TreeAct::NewQuery(table.clone())));
             menu::separator(ui);
-            item(ui, "tree-menu-copy-name", "Copy name", "Ctrl+C", state.copy_name.as_ref(), TreeAct::CopyName(table.clone()));
+            add(ui, old("tree-menu-copy-name", "Copy name", "Ctrl+C", state.copy_name.as_ref(), TreeAct::CopyName(table.clone())));
+            if system {
+                return;
+            }
+            menu::separator(ui);
+            let export = cancel.as_ref().map(|c| matches!(c.act, TreeAct::CancelTransfer(true)));
+            match &cancel {
+                Some(c) if export == Some(true) => add(ui, m4_item(c.id, c.label, None, c.act.clone())),
+                _ => add(ui, m4_item("tree-menu-export", "Export…", state.export.as_deref(), TreeAct::Export(table.clone()))),
+            }
+            match &cancel {
+                Some(c) if export == Some(false) => add(ui, m4_item(c.id, c.label, None, c.act.clone())),
+                _ => {
+                    let why = no_rows.as_deref().or(state.import.as_deref());
+                    add(ui, m4_item("tree-menu-import", "Import…", why, TreeAct::Import(table.clone())));
+                }
+            }
         });
+        self.keys_done(&row, first, shown.is_some());
         if shown.is_some() && chosen.is_none() {
-            self.now = Some(table.clone());
+            self.now = Some(row);
+        }
+        self.acts.extend(chosen);
+    }
+
+    /// The menu of user schema `schema`'s row (`tables` of them), attached to `r`, when it is
+    /// open: Export tables…, Import as new table…, and where schemas are databases, a line and
+    /// Export database…, Import database….
+    fn show_schema(&mut self, r: &Response, schema: &str, tables: usize, tags: &mut Tags) {
+        let row = MenuRow::Schema(schema.to_owned());
+        let (keyed, mut first) = self.by_keys(r, &row);
+        let cancel = self.cancel_on(&row);
+        let state = &self.state;
+        let empty = (tables == 0).then(|| format!("{schema} has no tables."));
+        let mut chosen = None;
+        let popup = egui::Popup::context_menu(r).style(menu::style(&r.ctx));
+        let popup = if keyed { popup.anchor(r.rect) } else { popup };
+        let shown = popup.show(|ui| {
+            let mut add = |ui: &mut egui::Ui, item: MenuItem<'_>| {
+                if let Some(act) = menu_item(ui, item, tags, &mut first) {
+                    chosen = Some(act);
+                }
+            };
+            let name = || schema.to_owned();
+            // A transfer from this row is the schema's export or the database's: its cancel
+            // stands in place of the entry that started it.
+            let database = self.transfer.as_ref().is_some_and(|t| t.database);
+            let (tables_running, database_running) = match &cancel {
+                Some(_) if !database => (true, false),
+                Some(_) => (false, true),
+                None => (false, false),
+            };
+            match &cancel {
+                Some(c) if tables_running => add(ui, m4_item(c.id, c.label, None, c.act.clone())),
+                _ => {
+                    let why = empty.as_deref().or(state.export_tables.as_deref());
+                    add(ui, m4_item("tree-menu-export-tables", "Export tables…", why, TreeAct::ExportTables(name())));
+                }
+            }
+            add(
+                ui,
+                m4_item("tree-menu-import-new-table", "Import as new table…", state.import_new_table.as_deref(), TreeAct::ImportNewTable(name())),
+            );
+            if !state.databases {
+                return;
+            }
+            menu::separator(ui);
+            let export = matches!(&cancel, Some(c) if matches!(c.act, TreeAct::CancelTransfer(true)));
+            match &cancel {
+                Some(c) if database_running && export => add(ui, m4_item(c.id, c.label, None, c.act.clone())),
+                _ => add(
+                    ui,
+                    m4_item("tree-menu-export-database", "Export database…", state.export_database.as_deref(), TreeAct::ExportDatabase(name())),
+                ),
+            }
+            match &cancel {
+                Some(c) if database_running && !export => add(ui, m4_item(c.id, c.label, None, c.act.clone())),
+                _ => add(
+                    ui,
+                    m4_item("tree-menu-import-database", "Import database…", state.import_database.as_deref(), TreeAct::ImportDatabase(name())),
+                ),
+            }
+        });
+        self.keys_done(&row, first, shown.is_some());
+        if shown.is_some() && chosen.is_none() {
+            self.now = Some(row);
         }
         self.acts.extend(chosen);
     }
@@ -683,6 +917,10 @@ fn draw_row(
         Row::Table { .. } => Some(ui.interact(TreeRow::expander(rect, level), egui::Id::new(("dbee-tree-expand", id)), Sense::click())),
         _ => None,
     };
+    // The row the keyboard lands on (Tab, Shift+Tab) is brought whole into view.
+    if r.gained_focus() || expand.as_ref().is_some_and(Response::gained_focus) {
+        ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+    }
     let is_selected = match (row, selected) {
         (Row::Table { s, t, .. }, Some(Selected::Table(sel))) => {
             catalog.schemas.get(s).and_then(|x| x.tables.get(t)).is_some_and(|x| x.table == *sel)
@@ -699,17 +937,19 @@ fn draw_row(
         *clicked = Some(r.id);
     }
     let focus_shown = look.focused || (*clicked == Some(r.id) && r.has_focus());
-    // The row whose menu is open keeps the `hover` ground, the pointer in the menu or not.
-    let menu_row = match row {
-        Row::Table { s, t, .. } => {
-            menu.last.as_ref().is_some_and(|m| catalog.schemas.get(s).and_then(|x| x.tables.get(t)).is_some_and(|x| x.table == *m))
-        }
-        _ => false,
+    // The row whose menu is open keeps the `hover` ground, the pointer in the menu or not; the
+    // row a transfer runs from shows the spinner.
+    let this_row = match row {
+        Row::Table { s, t, .. } => catalog.schemas.get(s).and_then(|x| x.tables.get(t)).map(|x| MenuRow::Table(x.table.clone())),
+        Row::Schema { s, system: false, .. } => catalog.schemas.get(s).map(|x| MenuRow::Schema(x.name.clone())),
+        _ => None,
     };
+    let menu_row = this_row.is_some() && menu.last == this_row;
+    let running = this_row.is_some() && menu.transfer.as_ref().map(|t| Some(&t.row)) == Some(this_row.as_ref());
     let hovered = look.hovered || menu_row || expand.as_ref().is_some_and(Response::hovered);
     let chevron_focused = expand.as_ref().is_some_and(|e| focus::shown(ui, e));
     let draw = |kind: TreeKind, name: &str, right: Option<&str>, open: Option<bool>| {
-        let drawn = TreeRow { level, kind, name, right, open, selected: is_selected, focused: focus_shown, chevron_focused, hovered };
+        let drawn = TreeRow { level, kind, name, right, open, selected: is_selected, focused: focus_shown, chevron_focused, hovered, running };
         let cut = drawn.paint(ui, rect);
         r.widget_info(|| drawn.widget_info());
         if let Some(e) = &expand {
@@ -735,12 +975,19 @@ fn draw_row(
                 Some(whole) => r.hint(whole),
                 None => r,
             };
-            tags.tag_value(id, &r, json!({ "open": open, "tables": tables }));
+            let mut value = json!({ "open": open, "tables": tables });
+            if running {
+                value["running"] = json!(true);
+            }
+            tags.tag_value(id, &r, value);
+            if !system && let Some(info) = catalog.schemas.get(s) {
+                menu.show_schema(&r, &info.name, info.tables.len(), tags);
+            }
             if r.clicked() {
                 return Click::ToggleSchema(s, system);
             }
         }
-        Row::Table { s, t: ti, open, .. } => {
+        Row::Table { s, t: ti, open, system } => {
             let Some(info) = catalog.schemas.get(s).and_then(|x| x.tables.get(ti)) else { return Click::None };
             draw(TreeKind::Relation(info.kind), &info.table.name, None, Some(open));
             let mut hover = format!("{} · {}", info.table.display(), kind_name(info.kind));
@@ -749,7 +996,7 @@ fn draw_row(
             }
             let r = r.hint(hover);
             tags.tag_value(id, &r, kind_name(info.kind));
-            menu.show(&r, &info.table, tags);
+            menu.show(&r, info, system, tags);
             // Egui's memory, not `Response::has_focus`, which is false while the window itself
             // lacks the system's focus: `take_keys` asks the memory too.
             if ui.memory(|m| m.has_focus(r.id)) {
@@ -815,7 +1062,7 @@ pub(crate) fn take_keys(app: &mut DbeeApp, ctx: &egui::Context) {
     }
     let tree = &app.view.work.tree;
     let target = match (&tree.menu_row, &tree.focused) {
-        (Some(table), _) => Some((table.clone(), true)),
+        (Some(MenuRow::Table(table)), _) => Some((table.clone(), true)),
         (None, Some((id, table))) if ctx.memory(|m| m.has_focus(*id)) => Some((table.clone(), false)),
         _ => None,
     };

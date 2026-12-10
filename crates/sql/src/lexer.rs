@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::Dialect;
-use crate::dialect::{Body, DoubleQuote, LexRules, Separator};
+use crate::dialect::{Bodies, Body, DoubleQuote, LexRules, Separator};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -161,13 +161,37 @@ pub fn tokenize(d: Dialect, sql: &str) -> Vec<Token> {
 /// session can turn backslash escapes off (`NO_BACKSLASH_ESCAPES`) and make `"…"` a name
 /// (`ANSI_QUOTES`).
 pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
-    let lex = &d.rules().lex;
-    let b = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    // An executable comment is open: its `*/` is a mark.
-    let mut open = false;
-    while i < b.len() {
+    Lexer::new(d, sql, reading, 0).collect()
+}
+
+/// The tokens of `sql` from byte `from` on, one at a time: [`tokenize_with`] for text that
+/// starts there outside any token, as a statement's start does.
+pub(crate) struct Lexer<'a> {
+    d: Dialect,
+    sql: &'a str,
+    reading: Reading,
+    i: usize,
+    /// An executable comment is open: its `*/` is a mark.
+    open: bool,
+}
+
+impl<'a> Lexer<'a> {
+    pub(crate) fn new(d: Dialect, sql: &'a str, reading: Reading, from: usize) -> Lexer<'a> {
+        Lexer { d, sql, reading, i: from, open: false }
+    }
+}
+
+impl Iterator for Lexer<'_> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        let (d, sql, reading) = (self.d, self.sql, self.reading);
+        let lex = &d.rules().lex;
+        let b = sql.as_bytes();
+        let mut i = self.i;
+        if i >= b.len() {
+            return None;
+        }
         let start = i;
         let c = b[i];
         let kind;
@@ -183,11 +207,11 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
             kind = TokenKind::Comment;
         } else if let Some(end) = executable_open(lex, b, i) {
             i = end;
-            open = true;
+            self.open = true;
             kind = TokenKind::ExecutableMark;
-        } else if executable_close(open, b, i) {
+        } else if executable_close(self.open, b, i) {
             i += 2;
-            open = false;
+            self.open = false;
             kind = TokenKind::ExecutableMark;
         } else if c == b'/' && at(b, i + 1) == b'*' {
             let mut depth = 1usize;
@@ -274,7 +298,7 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
             while i < b.len() && is_ident_cont(b[i]) {
                 i += 1;
             }
-            kind = if d.is_keyword(&sql[start..i]) { TokenKind::Keyword } else { TokenKind::Ident };
+            kind = if sql.get(start..i).is_some_and(|w| d.is_keyword(w)) { TokenKind::Keyword } else { TokenKind::Ident };
         } else if c == b';' {
             i += 1;
             kind = TokenKind::Semicolon;
@@ -284,7 +308,7 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
                 && is_op_byte(lex, b[i])
                 && !dash_comment(lex, b, i)
                 && !(b[i] == b'/' && at(b, i + 1) == b'*')
-                && !executable_close(open, b, i)
+                && !executable_close(self.open, b, i)
             {
                 i += 1;
             }
@@ -298,16 +322,9 @@ pub fn tokenize_with(d: Dialect, sql: &str, reading: Reading) -> Vec<Token> {
             kind = TokenKind::Other;
         }
         let end = i.min(b.len());
-        out.push(Token { kind, range: start..end });
-        i = end;
+        self.i = end;
+        Some(Token { kind, range: start..end })
     }
-    out
-}
-
-struct Stmt {
-    range: Range<usize>,
-    /// End of the span: through the `;` and the whitespace after it.
-    span_end: usize,
 }
 
 pub(crate) fn word<'a>(sql: &'a str, t: &Token) -> Option<&'a str> {
@@ -335,47 +352,127 @@ fn ws_end(b: &[u8], mut at: usize) -> usize {
     at
 }
 
-fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
+/// What [`scan_one`] found from where it started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scan {
+    /// A statement: `range` from its first significant token to the last before its end, `end`
+    /// just past its terminator (`;` or the `DELIMITER`), or the text's end when it has none
+    /// (`terminated: false`).
+    Statement { range: Range<usize>, end: usize, terminated: bool },
+    /// MySQL's `DELIMITER` line, at a statement's start, through `end` (the line break excluded):
+    /// `delimiter` holds the new one, `None` for `;`, and is `None` itself for a `DELIMITER` that
+    /// names none.
+    Line { end: usize, delimiter: Option<Option<Range<usize>>> },
+    /// Only whitespace and comments to the end of the text.
+    Empty,
+}
+
+/// How [`scan_one`] reads.
+struct ScanFrom<'a> {
+    reading: Reading,
+    /// The `DELIMITER` in force (MySQL), `None` for `;`.
+    delimiter: Option<&'a str>,
+}
+
+/// The tokens [`scan_one`] has read, from the lexer, as far as it needed: `toks[k]` is token
+/// number `k`.
+struct Stream<'a> {
+    lexer: Lexer<'a>,
+    toks: Vec<Token>,
+}
+
+impl Stream<'_> {
+    /// Token number `k`, lexed if need be; `None` past the end of the text.
+    fn get(&mut self, k: usize) -> Option<&Token> {
+        while self.toks.len() <= k {
+            let t = self.lexer.next()?;
+            self.toks.push(t);
+        }
+        self.toks.get(k)
+    }
+
+    /// Lexes the tokens after `k` up to the first the server reads as code, or the end.
+    fn lex_to_next_code(&mut self, k: usize) {
+        let mut j = k.saturating_add(1);
+        while self.get(j).is_some_and(|t| !code(t)) {
+            j = j.saturating_add(1);
+        }
+    }
+
+    /// Lexes the tokens a statement's header can read from `k` on: 16 the server reads as code,
+    /// or up to a `;`, or the end of the text.
+    fn header(&mut self, k: usize) {
+        let (mut j, mut codes) = (k, 0usize);
+        while codes < 16 {
+            let Some(t) = self.get(j) else { return };
+            if t.kind == TokenKind::Semicolon {
+                return;
+            }
+            codes += usize::from(code(t));
+            j = j.saturating_add(1);
+        }
+    }
+}
+
+/// The end of the line from `from`: the first line feed or carriage return, else the end of the
+/// text.
+fn line_end(sql: &str, from: usize) -> usize {
+    sql.as_bytes().get(from..).and_then(|r| r.iter().position(|&c| c == b'\n' || c == b'\r')).map_or(sql.len(), |p| from.saturating_add(p))
+}
+
+/// The first statement of `sql` at or after `from`, which is outside any token (the text's start
+/// or a statement's end). One linear pass over the statement, lexed from `from` as far as it
+/// reads.
+fn scan_one(d: Dialect, sql: &str, from: usize, how: &ScanFrom<'_>) -> Scan {
+    let mut s = Stream { lexer: Lexer::new(d, sql, how.reading, from), toks: Vec::new() };
     let lex = &d.rules().lex;
-    let toks = tokenize_with(d, sql, reading);
     let b = sql.as_bytes();
-    let mut out = Vec::new();
     let mut cur: Option<Range<usize>> = None;
     let grow = |cur: &mut Option<Range<usize>>, from: usize, to: usize| match cur {
         Some(r) => r.end = to,
         None => *cur = Some(from..to),
     };
-    // MySQL's `DELIMITER` command: the statement end, when it is not `;`.
-    let mut delimiter: Option<&str> = None;
-    // Bytes before `pos` are done with (a `DELIMITER` line, a delimiter inside a word).
-    let mut pos = 0;
     let mut body = Body::Plain;
+    let mut plain = true;
     // An executable comment is open: a `;` in it ends no statement, as on the server.
     let mut executable = false;
-    for (k, t) in toks.iter().enumerate() {
-        if t.range.end <= pos || !significant(t) {
+    // Brackets open in the statement, where they keep a `;`.
+    let mut brackets = 0usize;
+    let counts_brackets = lex.separator == Separator::SemicolonOutsideBrackets;
+    // Bytes before `pos` are done with (a delimiter inside a token).
+    let mut pos = from;
+    let mut k = 0usize;
+    loop {
+        let Some(t) = s.get(k).cloned() else {
+            return cur.map_or(Scan::Empty, |range| Scan::Statement { range, end: sql.len(), terminated: false });
+        };
+        if !significant(&t) {
+            k += 1;
             continue;
         }
         if t.kind == TokenKind::ExecutableMark {
-            executable = executable_start(t, sql);
+            executable = executable_start(&t, sql);
         }
         let opaque = matches!(t.kind, TokenKind::String | TokenKind::QuotedIdent);
-        if opaque && t.range.start < pos {
-            continue;
-        }
         let from = t.range.start.max(pos);
-        if lex.separator == Separator::DelimiterCommand && cur.is_none() && is_word(sql, t, "delimiter") {
-            let line_end = b.get(t.range.end..).and_then(|r| r.iter().position(|&c| c == b'\n' || c == b'\r')).map_or(b.len(), |p| t.range.end + p);
-            let line = sql.get(t.range.end..line_end).unwrap_or_default();
-            if let Some(new) = line.split_ascii_whitespace().next() {
-                delimiter = (new != ";").then_some(new);
-            }
-            pos = line_end;
-            continue;
+        if cur.is_none() && lex.separator == Separator::DelimiterCommand && is_word(sql, &t, "delimiter") {
+            let end = line_end(sql, t.range.end);
+            let line = sql.get(t.range.end..end).unwrap_or_default();
+            // A `DELIMITER` naming nothing keeps the one in force: a line of its own.
+            let new = match line.split_ascii_whitespace().next() {
+                Some(";") => Some(None),
+                Some(w) => {
+                    let at = line.find(w).map_or(t.range.end, |p| t.range.end + p);
+                    Some(Some(at..at + w.len()))
+                }
+                None => None,
+            };
+            return Scan::Line { end, delimiter: new };
         }
-        if let Some(delim) = delimiter {
+        if let Some(delim) = how.delimiter {
             if opaque {
                 grow(&mut cur, from, t.range.end);
+                k += 1;
                 continue;
             }
             let (mut p, mut piece) = (from, from);
@@ -385,7 +482,7 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
                         grow(&mut cur, piece, p);
                     }
                     if let Some(range) = cur.take() {
-                        out.push(Stmt { range, span_end: ws_end(b, p + delim.len()) });
+                        return Scan::Statement { range, end: p + delim.len(), terminated: true };
                     }
                     p += delim.len();
                     piece = p;
@@ -397,24 +494,69 @@ fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
                 grow(&mut cur, piece, t.range.end);
             }
             pos = piece.max(t.range.end);
+            k += 1;
             continue;
         }
         if cur.is_none() {
-            body = lex.bodies.body(sql, &toks, k);
-        }
-        if t.kind == TokenKind::Semicolon && body.depth() == 0 && !executable {
-            if let Some(range) = cur.take() {
-                out.push(Stmt { range, span_end: ws_end(b, t.range.end) });
+            if lex.bodies != Bodies::None {
+                s.header(k);
             }
+            body = lex.bodies.body(sql, &s.toks, k);
+            plain = matches!(body, Body::Plain);
+        }
+        if counts_brackets {
+            match sql.get(t.range.clone()) {
+                Some("(") => brackets = brackets.saturating_add(1),
+                Some(")") => brackets = brackets.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if t.kind == TokenKind::Semicolon && body.depth() == 0 && brackets == 0 && !executable {
+            if let Some(range) = cur.take() {
+                return Scan::Statement { range, end: t.range.end, terminated: true };
+            }
+            k += 1;
             continue;
         }
-        body.step(sql, &toks, k);
+        if !plain {
+            if matches!(body, Body::Compound(_)) {
+                s.lex_to_next_code(k);
+            }
+            body.step(sql, &s.toks, k);
+        }
         grow(&mut cur, from, t.range.end);
+        k += 1;
     }
-    if let Some(range) = cur {
-        out.push(Stmt { range, span_end: sql.len() });
+}
+
+struct Stmt {
+    range: Range<usize>,
+    /// End of the span: through the `;` and the whitespace after it.
+    span_end: usize,
+}
+
+fn scan_statements(d: Dialect, sql: &str, reading: Reading) -> Vec<Stmt> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    // MySQL's `DELIMITER` command: the statement end, when it is not `;`.
+    let mut delimiter: Option<&str> = None;
+    let mut at = 0;
+    loop {
+        let how = ScanFrom { reading, delimiter };
+        match scan_one(d, sql, at, &how) {
+            Scan::Statement { range, end, terminated } => {
+                out.push(Stmt { range, span_end: if terminated { ws_end(b, end) } else { end } });
+                at = end;
+            }
+            Scan::Line { end, delimiter: new } => {
+                if let Some(new) = new {
+                    delimiter = new.and_then(|r| sql.get(r));
+                }
+                at = end;
+            }
+            Scan::Empty => return out,
+        }
     }
-    out
 }
 
 /// Statements split on top-level `;`. Leading whitespace and comments, trailing comments and the
@@ -671,6 +813,78 @@ mod tests {
             pieces(Dialect::Postgres, "CREATE TRIGGER t BEGIN SELECT 1; END; SELECT 2"),
             ["CREATE TRIGGER t BEGIN SELECT 1", "END", "SELECT 2"]
         );
+    }
+
+    /// A PostgreSQL function or procedure with an SQL-standard body (`BEGIN ATOMIC … END`) is one
+    /// statement, its `;`s kept: after `CREATE [OR REPLACE] FUNCTION | PROCEDURE`, outside
+    /// brackets, `BEGIN ATOMIC` opens a block, `CASE` one inside a block, `END` closes one.
+    /// Nothing else changes its split.
+    #[test]
+    fn postgres_sql_standard_bodies() {
+        let pg = Dialect::Postgres;
+        let f = "CREATE FUNCTION s.f(x integer) RETURNS integer\n    LANGUAGE sql\n    BEGIN ATOMIC\n SELECT CASE WHEN (x > 0) THEN (x + 1) ELSE 0 END AS \"case\";\n SELECT 'END;';\nEND";
+        assert_eq!(pieces(pg, &format!("{f};\nSELECT 2;")), [f, "SELECT 2"]);
+        let p = "CREATE OR REPLACE PROCEDURE s.p(IN x integer)\n    LANGUAGE sql\n    BEGIN ATOMIC\n INSERT INTO s.t (a, note)\n   VALUES (x, 'END;');\n INSERT INTO s.t (a)\n   VALUES (CASE x WHEN 1 THEN 10 ELSE 20 END);\nEND";
+        assert_eq!(pieces(pg, &format!("{p};\nALTER PROCEDURE s.p(IN x integer) OWNER TO o;")), [p, "ALTER PROCEDURE s.p(IN x integer) OWNER TO o"]);
+        // A `CASE … END` in brackets is not counted, nor is its `END`.
+        let bracketed = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (CASE WHEN true THEN 1 END); END";
+        assert_eq!(pieces(pg, &format!("{bracketed}; SELECT 3")), [bracketed, "SELECT 3"]);
+        // Outside a block, `CASE … END` is a plain expression; a `$$` body is one token.
+        assert_eq!(
+            pieces(pg, "CREATE FUNCTION f() RETURNS int RETURN CASE WHEN true THEN 1 END; SELECT 4"),
+            ["CREATE FUNCTION f() RETURNS int RETURN CASE WHEN true THEN 1 END", "SELECT 4"]
+        );
+        assert_eq!(
+            pieces(pg, "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql; SELECT 5"),
+            ["CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql", "SELECT 5"]
+        );
+        // Not a routine: `BEGIN` and `END` are statements of their own.
+        assert_eq!(pieces(pg, "BEGIN; SELECT 1; END; SELECT 2"), ["BEGIN", "SELECT 1", "END", "SELECT 2"]);
+        assert_eq!(
+            pieces(pg, "CREATE TABLE t (a int); BEGIN; CREATE VIEW v AS SELECT CASE WHEN true THEN 1 END; END;"),
+            ["CREATE TABLE t (a int)", "BEGIN", "CREATE VIEW v AS SELECT CASE WHEN true THEN 1 END", "END"]
+        );
+        // A body cut by the text's end is one statement, unterminated.
+        assert_eq!(
+            pieces(pg, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;"),
+            ["CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1;"]
+        );
+    }
+
+    /// A routine named `begin` (pg_dump writes the name unquoted) opens no block: the statement
+    /// ends at its `;`, where the server's grammar ends it.
+    #[test]
+    fn postgres_a_routine_named_begin_ends_at_its_semicolon() {
+        let pg = Dialect::Postgres;
+        let f = "CREATE FUNCTION public.begin() RETURNS integer\n    LANGUAGE sql\n    AS $$SELECT 7$$";
+        assert_eq!(
+            pieces(pg, &format!("{f};\nALTER FUNCTION public.begin() OWNER TO o;\nSELECT 2;")),
+            [f, "ALTER FUNCTION public.begin() OWNER TO o", "SELECT 2"]
+        );
+        let p = "CREATE PROCEDURE public.begin() LANGUAGE sql BEGIN ATOMIC SELECT 1; END";
+        assert_eq!(pieces(pg, &format!("{p}; SELECT 3")), [p, "SELECT 3"]);
+        let named = "CREATE FUNCTION public.f(begin integer) RETURNS integer LANGUAGE sql BEGIN /* c */ ATOMIC SELECT begin; END";
+        assert_eq!(pieces(pg, &format!("{named}; SELECT 4")), [named, "SELECT 4"]);
+        for f in [
+            "CREATE FUNCTION public.made() RETURNS public.begin LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION public.made() RETURNS begin LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION public.back(begin integer) RETURNS integer LANGUAGE sql RETURN begin",
+            "CREATE OR REPLACE FUNCTION begin() RETURNS integer LANGUAGE sql RETURN 1",
+        ] {
+            assert_eq!(pieces(pg, &format!("{f}; SELECT 5")), [f, "SELECT 5"]);
+        }
+    }
+
+    /// A `;` inside brackets ends no PostgreSQL statement: a rule of several actions, as pg_dump
+    /// writes it, is one. MySQL and SQLite end a statement at any `;`.
+    #[test]
+    fn postgres_semicolons_in_brackets_end_nothing() {
+        let rule = "CREATE RULE r AS\n    ON INSERT TO public.t DO INSTEAD ( INSERT INTO public.u (a)\n  VALUES (new.a);\n DELETE FROM public.v\n  WHERE (v.a = new.a);\n)";
+        assert_eq!(pieces(Dialect::Postgres, &format!("{rule};\nSELECT 1;")), [rule, "SELECT 1"]);
+        assert_eq!(pieces(Dialect::Postgres, "SELECT (1; SELECT 2"), ["SELECT (1; SELECT 2"]);
+        assert_eq!(pieces(Dialect::Postgres, "SELECT 1); SELECT 2"), ["SELECT 1)", "SELECT 2"]);
+        assert_eq!(pieces(Dialect::MySql, "SELECT (1; SELECT 2)"), ["SELECT (1", "SELECT 2)"]);
+        assert_eq!(pieces(Dialect::Sqlite, "SELECT (1; SELECT 2)"), ["SELECT (1", "SELECT 2)"]);
     }
 
     #[test]

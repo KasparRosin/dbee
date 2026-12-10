@@ -20,17 +20,21 @@ use super::icon::Icon;
 use super::results::{CountShown, RowCount, Time};
 use super::segmented::Segmented;
 use super::status::{Piece, piece};
-use super::tooltip::Hint;
 use crate::theme::size::{
     BAR_CELL_H, BAR_H, BAR_LINE, CHANGES_GAP, FILTER_BAR_PAD_X, FILTER_BAR_PAD_Y, FILTER_GAP, FILTER_ROW_H, ICON_BUTTON, PAGING_GAP, PAGING_NOTE_GAP,
     PAGING_NOTE_MIN, PAGING_PAD_RIGHT, STAGED_MARK, STAGED_MARK_GAP, TABLE_BAR_GAP, TABLE_BAR_PAD_X, TABLE_CANCEL_PAD_X, TABLE_LOADING_GAP,
 };
 use crate::theme::{Text, tokens};
 
-/// Why IMPORT is off, on its hover.
-pub const IMPORT_LATER: &str = "Import rows: not now, import comes in a later version of dbee.";
-/// Why the table bar's EXPORT is off, on its hover.
-pub const EXPORT_LATER: &str = "Export these rows: not now, export comes in a later version of dbee.";
+/// What the table bar's EXPORT does now: off (the caller says why on hover), ready,
+/// or running the tab's export with its share done when known (the spinner and CANCEL, the
+/// cell's ground filled to the share; a click cancels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cell {
+    Off,
+    Ready,
+    Running(Option<f32>),
+}
 
 /// Which of the table's views shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +84,10 @@ pub enum TableAsked {
     AddRow,
     Count,
     Value,
+    /// EXPORT: the export dialog when ready, the export's cancel while it runs.
+    Export,
+    /// IMPORT: the import page for the table.
+    Import,
 }
 
 /// The table bar as drawn: each part shown, the form it took for its room, and what a click
@@ -99,14 +107,15 @@ pub struct TableShown {
 }
 
 /// Which of the table bar's parts show, short of room. They give way in this order (the first
-/// first): the count's range (`1–100 of`), IMPORT and EXPORT, REFRESH's and + ROW's words (their
-/// icons stay), the count's words (COUNT, COUNT ROWS or COUNTING stay), then the facts. The
-/// structure state's facts go first, then REFRESH's word ([`TableFit::STRUCTURE_FORMS`]). Past
-/// that the left group is cut at the bar's end.
+/// first): the count's range (`1–100 of`), IMPORT's and EXPORT's words, REFRESH's and + ROW's
+/// words (every icon stays, and each still names its button), the count's words (COUNT, COUNT
+/// ROWS or COUNTING stay), then the facts. IMPORT and EXPORT never leave the bar: they are the
+/// table's way in and out. The structure state's facts go first, then REFRESH's word
+/// ([`TableFit::STRUCTURE_FORMS`]). Past that the left group is cut where IMPORT begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableFit {
     pub range: bool,
-    pub import_export: bool,
+    pub io_words: bool,
     pub words: bool,
     pub count_words: bool,
     pub count: bool,
@@ -116,20 +125,20 @@ impl TableFit {
     /// Every form, from the widest to the narrowest: each gives way one step more than the one
     /// before it.
     pub const FORMS: [TableFit; 6] = [
-        TableFit { range: true, import_export: true, words: true, count_words: true, count: true },
-        TableFit { range: false, import_export: true, words: true, count_words: true, count: true },
-        TableFit { range: false, import_export: false, words: true, count_words: true, count: true },
-        TableFit { range: false, import_export: false, words: false, count_words: true, count: true },
-        TableFit { range: false, import_export: false, words: false, count_words: false, count: true },
-        TableFit { range: false, import_export: false, words: false, count_words: false, count: false },
+        TableFit { range: true, io_words: true, words: true, count_words: true, count: true },
+        TableFit { range: false, io_words: true, words: true, count_words: true, count: true },
+        TableFit { range: false, io_words: false, words: true, count_words: true, count: true },
+        TableFit { range: false, io_words: false, words: false, count_words: true, count: true },
+        TableFit { range: false, io_words: false, words: false, count_words: false, count: true },
+        TableFit { range: false, io_words: false, words: false, count_words: false, count: false },
     ];
 
     /// The structure state's forms (it has no count, IMPORT or EXPORT), from the widest: every
     /// part; the facts gone; REFRESH's word gone too (CANCEL keeps its word).
     pub const STRUCTURE_FORMS: [TableFit; 3] = [
-        TableFit { range: true, import_export: true, words: true, count_words: true, count: true },
-        TableFit { range: false, import_export: false, words: true, count_words: false, count: false },
-        TableFit { range: false, import_export: false, words: false, count_words: false, count: false },
+        TableFit { range: true, io_words: true, words: true, count_words: true, count: true },
+        TableFit { range: false, io_words: false, words: true, count_words: false, count: false },
+        TableFit { range: false, io_words: false, words: false, count_words: false, count: false },
     ];
 }
 
@@ -192,10 +201,11 @@ impl TableBar {
         }
     }
 
-    /// IMPORT, EXPORT and the toggle at the bar's right end (the data view's only).
-    fn right_buttons(&self) -> (BarButton<'static>, BarButton<'static>, Option<BarButton<'static>>) {
-        let import = BarButton::label(Icon::Import, "Import").over_line();
-        let export = BarButton::label(Icon::Export, "Export").over_line().divider(false);
+    /// IMPORT and EXPORT, with their words or without, and the toggle at the bar's right end (the
+    /// data view's only).
+    fn right_buttons(&self, words: bool) -> (BarButton<'static>, BarButton<'static>, Option<BarButton<'static>>) {
+        let import = BarButton::label(Icon::Import, "Import").over_line().words(words);
+        let export = BarButton::label(Icon::Export, "Export").over_line().words(words).divider(false);
         (import, export, self.value.map(|on| BarButton::icon(Icon::Panel).on(on).over_line()))
     }
 
@@ -205,16 +215,19 @@ impl TableBar {
     pub fn fit(&self, ui: &Ui, room: f32) -> TableFit {
         let facts = self.facts(ui);
         let data = self.view == View::Data;
-        let (import, export, toggle) = self.right_buttons();
+        let (_, _, toggle) = self.right_buttons(true);
         let toggle_w = toggle.as_ref().map_or(0.0, |b| b.width(ui));
-        let io_w = import.width(ui) + export.width(ui);
+        let io_w = |words: bool| {
+            let (import, export, _) = self.right_buttons(words);
+            import.width(ui) + export.width(ui)
+        };
         let needs = |fit: TableFit| {
             let first = match self.loading {
                 Some(_) => cancel_width(ui),
                 None => Self::refresh_button(fit.words).width(ui),
             };
             let add = if data { Self::add_button(fit.words).width(ui) } else { 0.0 };
-            let right = if data { toggle_w + if fit.import_export { io_w } else { 0.0 } } else { 0.0 };
+            let right = if data { toggle_w + io_w(fit.io_words) } else { 0.0 };
             let facts = match self.facts_width(ui, &facts, fit) {
                 w if w > 0.0 => w + 2.0 * TABLE_BAR_GAP,
                 _ => 0.0,
@@ -227,8 +240,15 @@ impl TableBar {
     }
 
     /// Draws it as wide as `ui`, 36 tall, in the first form that fits ([`TableBar::fit`]); short
-    /// of all room the left group is cut at the bar's end. Nothing is drawn past the bar.
+    /// of all room the left group is cut where the right one begins. Nothing is drawn past the bar.
+    /// IMPORT and EXPORT are off ([`TableBar::show_io`]).
     pub fn show(self, ui: &mut Ui) -> TableShown {
+        self.show_io(ui, Cell::Off, false)
+    }
+
+    /// [`TableBar::show`], with EXPORT as `export_cell` says and IMPORT on or off as `import_on`
+    /// says; the caller says why each is off.
+    pub fn show_io(self, ui: &mut Ui, export_cell: Cell, import_on: bool) -> TableShown {
         let t = tokens(ui.ctx());
         let (bar, cell) = bar_ground(ui, Line::Bottom);
         let clip = ui.clip_rect().intersect(cell);
@@ -236,23 +256,22 @@ impl TableBar {
         let data = self.view == View::Data;
         let fit = self.fit(ui, cell.width());
         let mut asked = None;
+        // The right end's width: IMPORT, EXPORT and the toggle (when there is one), off in the
+        // structure view. The left group is cut where it begins.
+        let (import, export, toggle) = self.right_buttons(fit.io_words);
+        let toggle_w = toggle.as_ref().map_or(0.0, |b| b.width(ui));
+        let right_w: f32 = if data { toggle_w + import.width(ui) + export.width(ui) } else { 0.0 };
+        let right_x = cell.right() - right_w;
         // The left, from the bar's end: REFRESH (or CANCEL's cell) and + ROW.
         let mut left = ui.new_child(UiBuilder::new().id_salt(bar.id.with("left")).max_rect(cell).layout(Layout::left_to_right(Align::Center)));
-        left.set_clip_rect(clip);
+        left.set_clip_rect(clip.intersect(Rect::from_min_max(cell.min, pos2(right_x, cell.bottom()))));
         left.spacing_mut().item_spacing.x = 0.0;
         let (refresh, cancel) = match self.loading {
             Some(_) => (None, Some(cancel_cell(&mut left))),
             None => (Some(left.add_enabled(self.can_refresh, Self::refresh_button(fit.words))), None),
         };
         let add = data.then(|| left.add_enabled(self.can_add, Self::add_button(fit.words)));
-        let left_end = left.min_rect().right();
-        // The right end: IMPORT, EXPORT and the toggle (when there is one), off in the structure
-        // view.
-        let (import, export, toggle) = self.right_buttons();
-        let toggle_w = toggle.as_ref().map_or(0.0, |b| b.width(ui));
-        let io = fit.import_export;
-        let right_w: f32 = if data { toggle_w + if io { import.width(ui) + export.width(ui) } else { 0.0 } } else { 0.0 };
-        let right_x = (cell.right() - right_w).max(left_end);
+        let left_end = left.min_rect().right().min(right_x);
         // Between them, ending 12 before IMPORT (or the bar's end): the count, LOADING, or the
         // structure's facts; none when the form leaves it out or there is no room for it.
         let facts = self.facts(ui);
@@ -298,14 +317,12 @@ impl TableBar {
             let mut right = ui.new_child(UiBuilder::new().id_salt(bar.id.with("right")).max_rect(lane).layout(Layout::left_to_right(Align::Center)));
             right.spacing_mut().item_spacing.x = 0.0;
             right.set_clip_rect(clip);
-            let (import, export) = if io {
-                (
-                    Some(right.add_enabled(false, import).hint_disabled(IMPORT_LATER)),
-                    Some(right.add_enabled(false, export).hint_disabled(EXPORT_LATER)),
-                )
-            } else {
-                (None, None)
-            };
+            let import = Some(right.add_enabled(import_on, import));
+            let export = Some(match export_cell {
+                Cell::Off => right.add_enabled(false, export),
+                Cell::Ready => right.add(export),
+                Cell::Running(share) => right.add(export.running(share)),
+            });
             (import, export, toggle.map(|toggle| right.add_enabled(!self.value_off, toggle)))
         } else {
             (None, None, None)
@@ -319,6 +336,10 @@ impl TableBar {
             asked = Some(TableAsked::AddRow);
         } else if clicked(&value) {
             asked = Some(TableAsked::Value);
+        } else if clicked(&export) {
+            asked = Some(TableAsked::Export);
+        } else if clicked(&import) {
+            asked = Some(TableAsked::Import);
         }
         TableShown { refresh, cancel, add, count, facts: shown_facts, import, export, value, fit, asked }
     }
@@ -818,10 +839,6 @@ mod tests {
             h.run();
         }
         assert_eq!(*h.state(), [TableAsked::Refresh, TableAsked::AddRow, TableAsked::Count, TableAsked::Value], "IMPORT and EXPORT ask nothing");
-        h.get_by_label("Import").hover();
-        h.run();
-        h.run();
-        assert!(texts(&h.output().shapes).iter().any(|(w, _, _)| w == IMPORT_LATER), "IMPORT's hover says why");
     }
 
     /// The table bar with no Value cell.
@@ -871,10 +888,11 @@ mod tests {
 
     #[test]
     fn the_table_bar_gives_way_in_its_order() {
-        // From wide to narrow: everything; the count without its range; IMPORT and
-        // EXPORT gone too; REFRESH and + ROW without their words; the count without its words,
-        // COUNT kept; the count gone; then the left group cut at the bar's end. No two parts
-        // overlap and nothing is drawn past the bar.
+        // From wide to narrow: everything; the count without its range; IMPORT and EXPORT
+        // without their words (their icons stay); REFRESH and + ROW without theirs; the count
+        // without its words, COUNT kept; the count gone; then the left group cut where IMPORT
+        // begins. IMPORT and EXPORT are drawn whole at every width that holds the five icons. No
+        // two parts overlap and nothing is drawn past the bar.
         let seen_rect = |r: &Response| Some(r.interact_rect).filter(|r| r.is_positive());
         let mut seen: Vec<(u32, usize)> = Vec::new();
         for width in (40..=900u32).rev().step_by(10) {
@@ -910,8 +928,15 @@ mod tests {
             let all = texts(shapes);
             let range = all.iter().any(|(w, _, _)| w.starts_with("1–100"));
             let words = all.iter().any(|(w, _, _)| w == "REFRESH");
+            let io_words = all.iter().any(|(w, _, _)| w == "IMPORT");
+            if width >= 200 {
+                for id in ["import", "export"] {
+                    let r = part(id).unwrap_or_else(|| panic!("{at}: `{id}` drawn"));
+                    assert!(r.width() >= 35.5, "{at}: `{id}` whole: {r:?}");
+                }
+            }
             // Each step of the ladder, in its order: shown or given way.
-            let steps = [range, part("import").is_some(), words, part("words").is_some(), part("count").is_some()];
+            let steps = [range, io_words, words, part("words").is_some(), part("count").is_some()];
             let form = steps.iter().take_while(|s| !**s).count();
             assert!(steps[form..].iter().all(|s| *s), "{at}: a later step gave way before an earlier one: {steps:?}");
             assert!(seen.last().is_none_or(|&(_, last)| form >= last), "{at}: room taken back: {seen:?} then {form}");
@@ -929,9 +954,12 @@ mod tests {
                 let r = s.shape.visual_bounding_rect().intersect(s.clip_rect);
                 assert!(!r.is_positive() || bar.expand(0.5).contains_rect(r), "{at}: drawn past the bar {bar:?}: {r:?}");
             }
-            if form >= 2 {
-                // A word that left its button still names it.
-                use egui_kittest::kittest::Queryable;
+            // A word that left its button still names it.
+            use egui_kittest::kittest::Queryable;
+            if form >= 2 && width >= 200 {
+                assert!(h.query_by_label("Import").is_some() && h.query_by_label("Export").is_some(), "{at}: IMPORT and EXPORT still named");
+            }
+            if form >= 3 {
                 assert!(h.query_by_label("Refresh").is_some(), "{at}: REFRESH still named");
             }
         }

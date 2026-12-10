@@ -5,6 +5,8 @@
 //! The servers come from `cargo xtask testdb up`, which writes `<repo>/target/testdb/env.json`
 //! (`xtask/src/testdb.rs`). A test that needs them starts with [`require_testdb!`]: without the
 //! servers it prints `SKIPPED: …` and returns, and with `DBEE_REQUIRE_ORACLES=1` it fails instead.
+//! A test that runs a database tool (`pg_dump`, `mysqldump`, …) asks for it with [`require_tool!`],
+//! under the same rule.
 //! The SQLite seed needs no server: [`sqlite_seeded`] builds it from `xtask/testdb/seed-sqlite.sql`.
 //! The repository is found from this crate's manifest directory, never from the current directory.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -299,14 +301,30 @@ pub fn env_file() -> PathBuf {
 
 /// The test servers when the env file exists and every server answers on its port; read once.
 pub fn testdb() -> Option<&'static TestDb> {
-    static DB: OnceLock<Option<TestDb>> = OnceLock::new();
-    DB.get_or_init(|| load_from(&env_file()).filter(reachable)).as_ref()
+    servers_or_why().as_ref().ok()
+}
+
+/// The test servers, or why there are none; decided once per test process.
+fn servers_or_why() -> &'static Result<TestDb, String> {
+    static DB: OnceLock<Result<TestDb, String>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let path = env_file();
+        let db = load_from(&path).ok_or_else(|| not_up_at(&path).to_owned())?;
+        let ports: Vec<(String, u16)> = db.servers.iter().map(|s| (s.name.clone(), s.port)).chain([("sshd".to_owned(), db.sshd.port)]).collect();
+        match first_silent(&ports, PORT_LIMIT, PORT_TRIES, PORT_PAUSE) {
+            Some(why) => Err(format!("{NOT_UP}: {why}")),
+            None => Ok(db),
+        }
+    })
 }
 
 /// Why [`testdb`] has no servers: [`OLD_ENV`] when the env file is JSON but not this tree's shape,
-/// else [`NOT_UP`].
+/// else [`NOT_UP`] with the server that did not answer, and after how long.
 pub fn not_up() -> &'static str {
-    not_up_at(&env_file())
+    match servers_or_why() {
+        Err(why) => why,
+        Ok(_) => NOT_UP,
+    }
 }
 
 fn not_up_at(path: &Path) -> &'static str {
@@ -355,10 +373,39 @@ fn parse(v: &Value) -> Option<TestDb> {
     })
 }
 
-/// Every published port accepts a TCP connection (an env file can outlive its containers).
-fn reachable(db: &TestDb) -> bool {
-    let ports = db.servers.iter().map(|s| s.port).chain([db.sshd.port]);
-    ports.into_iter().all(|p| TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], p)), Duration::from_secs(2)).is_ok())
+/// How long one connect to a test server's port may take. A loaded machine (a full workspace
+/// test run beside other builds) has been measured to need more than 2 s for one.
+const PORT_LIMIT: Duration = Duration::from_secs(5);
+/// How often a port is tried before its server counts as down.
+const PORT_TRIES: u32 = 3;
+/// The pause between two tries of a port.
+const PORT_PAUSE: Duration = Duration::from_secs(1);
+
+/// The first of `ports` (named) on 127.0.0.1 that accepts no TCP connection in `tries` tries of
+/// at most `limit` each, `pause` apart, said with its name, its port, the last error and the time
+/// spent on it; `None` when every one answers (an env file can outlive its containers).
+fn first_silent(ports: &[(String, u16)], limit: Duration, tries: u32, pause: Duration) -> Option<String> {
+    for (name, port) in ports {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        for n in 0..tries.max(1) {
+            if n > 0 {
+                std::thread::sleep(pause);
+            }
+            match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], *port)), limit) {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        if let Some(e) = last {
+            let secs = start.elapsed().as_secs_f64();
+            return Some(format!("{name} (port {port}) did not answer: {e} ({} tries, {secs:.1} s)", tries.max(1)));
+        }
+    }
+    None
 }
 
 /// `DBEE_REQUIRE_ORACLES=1`: a test that would skip fails instead.
@@ -385,6 +432,49 @@ macro_rules! require_testdb {
                     ::core::panic!("DBEE_REQUIRE_ORACLES=1 and {}", $crate::not_up());
                 }
                 $crate::skipped(&::std::format!("{}: {}", ::core::module_path!(), $crate::not_up()));
+                return;
+            }
+        }
+    };
+}
+
+/// What a test skipped for a missing tool says after `<tool> is not installed`.
+pub const NO_TOOL: &str = "install the database tools docs/testing.md §3 lists";
+
+/// `<what> is not installed (…)`: why a test asking for a database tool ([`require_tool!`]) did
+/// not run.
+pub fn no_tool(what: impl std::fmt::Display) -> String {
+    format!("{what} is not installed ({NO_TOOL})")
+}
+
+/// The first `name` in `PATH`'s absolute folders that is a file, any version: for tests that run a
+/// tool by name only (`psql` as a libpq client, `sqlite3` as an oracle). A tool of a family and
+/// version is found by `dbee_dump::tools`, as dbee finds it.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|f| f.is_file())
+}
+
+/// `let tool = require_tool!(lookup, what);` gives the `T` of `lookup: Option<T>`, or returns from
+/// the test with `SKIPPED: <module>: <what> is not installed (…)` on stderr. With
+/// `DBEE_REQUIRE_ORACLES=1` it panics instead, as [`require_testdb!`] does: the full check and CI
+/// install every tool, so a missing one never makes a green run that tested nothing. `what` names
+/// the tool as the developer would install it (`"pg_dump 14"`, `"mysqldump 26.10"`).
+///
+/// The lookup is the caller's, as this crate sits below every other: a tool of a family and
+/// version through `dbee_dump::tools` (`search` and `choose`, the rules dbee itself applies), a
+/// tool by name through [`on_path`]. Only the expanding test code panics.
+#[macro_export]
+macro_rules! require_tool {
+    ($lookup:expr, $what:expr $(,)?) => {
+        match $lookup {
+            ::core::option::Option::Some(tool) => tool,
+            ::core::option::Option::None => {
+                let why = $crate::no_tool($what);
+                if $crate::oracles_required() {
+                    ::core::panic!("DBEE_REQUIRE_ORACLES=1 and {why}");
+                }
+                $crate::skipped(&::std::format!("{}: {why}", ::core::module_path!()));
                 return;
             }
         }
@@ -465,6 +555,22 @@ pub fn mysql(server: &Server, sql: &str) -> Result<String, String> {
     }
 }
 
+/// The largest packet `mysqldump` and `mariadb-dump` take, in bytes: a dump of a row larger than
+/// the tool's packet limit ends in "lost connection".
+pub const DUMP_PACKET: u64 = 1 << 30;
+
+/// A `mysqldump` or `mariadb-dump` of `server` run as dbee runs one, whatever the machine's option
+/// files say: `--no-defaults` (no `/etc/mysql`, no `~/.my.cnf`; it must come first), the packet
+/// limit [`DUMP_PACKET`], `127.0.0.1` and the server's port, as root, the password in `MYSQL_PWD`,
+/// never on the command line. The caller adds TLS, the options and the databases.
+pub fn dump_command(tool: &Path, server: &Server) -> Result<Command, String> {
+    let db = testdb().ok_or_else(|| not_up().to_owned())?;
+    let mut c = Command::new(tool);
+    c.env("MYSQL_PWD", &db.password).arg("--no-defaults").arg(format!("--max-allowed-packet={DUMP_PACKET}"));
+    c.args(["--host=127.0.0.1", &format!("--port={}", server.port), "--user=root"]);
+    Ok(c)
+}
+
 /// Run `sql` on a server with its kind's client, as [`KindInfo::user`] on
 /// [`KindInfo::database`]: one line per row, the values separated by `|`, NULL as an empty value
 /// (`psql -At`'s shape, on every kind). Returns stdout, or stderr on error.
@@ -477,6 +583,35 @@ pub fn sql(server: &Server, sql: &str) -> Result<String, String> {
             Ok(out.lines().map(line).map(|l| l + "\n").collect())
         }
         None => Err(format!("{} has no client", server.name)),
+    }
+}
+
+/// Drops what it names on `server` when it goes out of scope, each with its own `DROP <what>`
+/// (`TABLE IF EXISTS scratch.t`, `SCHEMA IF EXISTS s CASCADE`, `DATABASE IF EXISTS d`): at the
+/// end of a test, also of one whose assertion failed, so a failed run leaves nothing on the shared
+/// servers for a later run's seed checks to find.
+pub struct DropAtEnd<'a> {
+    server: &'a Server,
+    objects: Vec<String>,
+}
+
+impl<'a> DropAtEnd<'a> {
+    /// Drops each of `objects` (what follows `DROP`), in order.
+    pub fn new(server: &'a Server, objects: impl IntoIterator<Item = String>) -> DropAtEnd<'a> {
+        DropAtEnd { server, objects: objects.into_iter().collect() }
+    }
+
+    /// Drops table `name` (schema-qualified, quoted as the server needs).
+    pub fn table(server: &'a Server, name: &str) -> DropAtEnd<'a> {
+        DropAtEnd { server, objects: vec![format!("TABLE IF EXISTS {name}")] }
+    }
+}
+
+impl Drop for DropAtEnd<'_> {
+    fn drop(&mut self) {
+        for what in &self.objects {
+            let _ = sql(self.server, &format!("DROP {what}"));
+        }
     }
 }
 
@@ -1126,6 +1261,25 @@ mod tests {
     }
 
     #[test]
+    fn a_port_that_answers_late_is_up_and_a_silent_one_is_named() {
+        // A free port, taken back only after the first try failed.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let _ = listener.accept();
+        });
+        let ports = vec![("late".to_owned(), port)];
+        assert_eq!(first_silent(&ports, Duration::from_secs(2), 3, Duration::from_millis(500)), None);
+        late.join().unwrap();
+
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let why = first_silent(&[("pg14".to_owned(), silent)], Duration::from_secs(1), 2, Duration::from_millis(100)).unwrap();
+        assert!(why.starts_with(&format!("pg14 (port {silent}) did not answer: ")), "{why}");
+        assert!(why.contains("(2 tries, "), "{why}");
+    }
+
+    #[test]
     fn kinds_have_their_ids_and_sleeps() {
         for k in Kind::ALL {
             assert_eq!(Kind::from_id(k.id()), Some(k));
@@ -1164,5 +1318,69 @@ mod tests {
         assert!(bare.ssh_dir().is_dir());
         assert!(!bare.ssh_dir().join("id_ed25519").exists() && !bare.ssh_dir().join("known_hosts").exists());
         assert_ne!(bare.home, src.home);
+    }
+
+    // ---- require_tool! -----------------------------------------------------------------------
+
+    /// What [`require_tool_child`] prints when the macro let it go on.
+    const WENT_ON: &str = "require_tool! went on";
+
+    /// Asks for a tool that is never there. Run only as a child process by the `require_tool_…`
+    /// tests, each with its own `DBEE_REQUIRE_ORACLES`: the variable is the process's, and changing
+    /// it inside a test would race the tests beside it.
+    #[test]
+    #[ignore = "a child process of the require_tool_… tests"]
+    fn require_tool_child() {
+        let _tool: PathBuf = require_tool!(None::<PathBuf>, "pg_dump 99");
+        println!("{WENT_ON}");
+    }
+
+    /// Runs [`require_tool_child`] in a child process of this test binary, with
+    /// `DBEE_REQUIRE_ORACLES=1` when `required`, else without it: its exit status, stdout and stderr.
+    fn run_child(required: bool) -> (bool, String, String) {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--exact", "tests::require_tool_child", "--nocapture", "--test-threads=1"]);
+        if required {
+            c.env("DBEE_REQUIRE_ORACLES", "1");
+        } else {
+            c.env_remove("DBEE_REQUIRE_ORACLES");
+        }
+        let out = c.stdin(Stdio::null()).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    #[test]
+    fn require_tool_gives_the_tool_it_found() {
+        let mut got = None;
+        let mut ask = || got = Some(require_tool!(Some(18), "pg_dump 18"));
+        ask();
+        assert_eq!(got, Some(18));
+    }
+
+    #[test]
+    fn require_tool_skips_without_the_tool() {
+        let (ok, stdout, stderr) = run_child(false);
+        assert!(ok, "the child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child did not run:\n{stdout}");
+        assert!(!stdout.contains(WENT_ON), "the test went on without the tool:\n{stdout}");
+        let line = format!("SKIPPED: dbee_testkit::tests: {}", no_tool("pg_dump 99"));
+        assert!(stderr.lines().any(|l| l == line), "no line {line:?} in:\n{stderr}");
+        assert!(line.contains("pg_dump 99 is not installed") && line.contains("docs/testing.md"), "{line}");
+    }
+
+    #[test]
+    fn require_tool_panics_under_require_oracles() {
+        let (ok, stdout, stderr) = run_child(true);
+        assert!(!ok, "the child passed:\n{stdout}\n{stderr}");
+        assert!(!stdout.contains(WENT_ON), "the test went on without the tool:\n{stdout}");
+        let message = format!("DBEE_REQUIRE_ORACLES=1 and {}", no_tool("pg_dump 99"));
+        assert!(stderr.contains(&message), "no {message:?} in:\n{stderr}");
+        assert!(!stderr.contains("SKIPPED"), "{stderr}");
+    }
+
+    #[test]
+    fn on_path_finds_only_files_in_absolute_path_folders() {
+        assert!(on_path("sh").is_some_and(|p| p.is_absolute() && p.ends_with("sh")));
+        assert_eq!(on_path("dbee-no-such-tool"), None);
     }
 }

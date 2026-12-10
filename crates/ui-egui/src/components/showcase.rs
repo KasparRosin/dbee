@@ -31,20 +31,20 @@ use super::rows::{ConnectionRow, TreeKind, TreeRow};
 use super::segmented::{Segment, Segmented};
 use super::sidebar::{self, Count};
 use super::skeleton;
-use super::status::{self, Activity, Connection, Facts};
+use super::status::{self, Activity, Connection, Facts, Share, Step, Transfer};
 use super::strip::{Strip, Tone};
 use super::structure::{self, HeaderCell, Heading};
 use super::swatch::{COLOURS, Swatch};
 use super::tab::{self, ListButton, NewTab, Tab};
 use super::table_bars::{self, Loading, PagingBar, TableBar, View};
-use super::toast::Toast;
+use super::toast::{self, Toast};
 use super::tooltip;
 use super::update::{UpdateButton, UpdateLook};
 use super::value::{self, CopyButton, Facts as ValueFacts, Panel, State as ValueState};
 use crate::theme::size::{
     BAR_H, CONNECTION_LOGO, CONNECTION_ROW_H, GRID_HEADER_H, KEYCAP_GAP, LINE_NUMBER_W, MENU_PAD, QS_LIST_GAP, QS_PAD, QS_ROW_H, QS_W,
-    RADIUS_CONTROL, ROW_H, SIDEBAR_COUNT_H, SLIM_BAR_H, SPACE_8, SPACE_12, SPACE_16, SPACE_24, SPACE_32, STRUCTURE_HEADER_H, STRUCTURE_HEADING_H,
-    STRUCTURE_ROW_H, TAB_H, TAB_LIST_GAP, TREE_ROW_H,
+    RADIUS_CONTROL, ROW_H, SIDEBAR_COUNT_H, SLIM_BAR_H, SPACE_4, SPACE_8, SPACE_12, SPACE_16, SPACE_24, SPACE_32, STRUCTURE_HEADER_H,
+    STRUCTURE_HEADING_H, STRUCTURE_ROW_H, TAB_H, TAB_LIST_GAP, TREE_ROW_H,
 };
 use crate::theme::{Text, Tokens, Words, connection_color, tokens};
 
@@ -91,6 +91,8 @@ const CONNECTION_LIST_W: f32 = 279.0;
 /// The status bar sections: bars this wide, this far apart.
 const STATUS_W: f32 = 1100.0;
 const STATUS_APART: f32 = 10.0;
+/// The app's smallest window is this wide.
+const SMALL_WINDOW_W: f32 = 640.0;
 /// The status bars' addresses, and a long path.
 static PG14: LazyLock<status::Address> = LazyLock::new(|| status::Address::Server("postgres@pg14:5432/dbee".into()));
 static TUNNEL: LazyLock<status::Address> = LazyLock::new(|| status::Address::Server("postgres@db.internal:5432/dbee via bastion.example.com".into()));
@@ -196,6 +198,286 @@ pub fn show(ui: &mut Ui) {
         waiting(ui);
         update_buttons(ui);
     });
+}
+
+/// The scenes `examples/components.rs --scene <name>` draws over the whole window, to look at a
+/// piece as the window shows it at a given size.
+pub const SCENES: &[&str] = &[
+    "notice",
+    "notices",
+    "notice-warnings",
+    "footers",
+    "check-lists",
+    "log-boxes",
+    "small-states",
+    "running",
+    "dialog-tall",
+    "dialog-tall-bottom",
+    "dialog-wide",
+];
+
+/// Draws scene `name` ([`SCENES`]) over all of `ui`: the window's ground, the status bar along its
+/// bottom, and the piece.
+pub fn scene(ui: &mut Ui, name: &str) {
+    let window = ui.max_rect();
+    // The footers scene stacks a bar per transfer state up from the bottom, 10 apart; the others
+    // have the one bar.
+    let activities = if name == "footers" { transfers().map(Some).to_vec() } else { vec![None] };
+    let mut bottom = window.bottom();
+    for activity in &activities {
+        let at = Rect::from_min_max(pos2(window.left(), bottom - SLIM_BAR_H), pos2(window.right(), bottom));
+        ui.scope_builder(UiBuilder::new().max_rect(at), |ui| {
+            let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
+            status::bar(ui, &Connection { name: "Shop live", colour: ConnectionColor::Blue, own: true }, &facts, activity.as_ref(), |_| {});
+        });
+        bottom = at.top() - STATUS_APART;
+    }
+    let exported = || Words::from("Exported 48,210 rows to ").name("orders-2026-12-05-1432.csv");
+    match name {
+        "notice" => {
+            toast::show(ui.ctx(), &[Toast::success(exported()).action("Open folder")], SLIM_BAR_H);
+        }
+        "notices" => {
+            let failed =
+                Words::from("The export failed: could not write ").name("prices-2026-12-05-1432.csv").plain(": disk full. No file was written.");
+            let toasts = [Toast::success(exported()).action("Open folder"), Toast::error(failed).action("Details"), Toast::success("Copied 2 rows")];
+            toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
+        }
+        "notice-warnings" => {
+            let (two, four) = warnings();
+            let sql = Words::from("Exported 1,204 rows to ").name("report-2026-12-05-1432.sql").plain(".");
+            let toasts = [
+                Toast::success(exported()).action("Open folder").warnings(&two, Some("Details")),
+                Toast::success(sql).action("Open folder").warnings(&four, Some("Details")),
+            ];
+            toast::show(ui.ctx(), &toasts, SLIM_BAR_H);
+        }
+        "check-lists" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
+                check_lists(ui);
+            });
+        }
+        "running" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)), |ui| {
+                ui.horizontal(running_cells);
+                ui.add_space(SPACE_16);
+                running_rows(ui);
+            });
+        }
+        "small-states" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)), |ui| {
+                small_states(ui);
+            });
+        }
+        "log-boxes" => {
+            let room = Rect::from_min_max(window.min + Vec2::splat(SPACE_16), pos2(window.right() - SPACE_16, bottom));
+            let short = window.height() < 480.0;
+            ui.scope_builder(UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Min).with_main_wrap(true)), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(SPACE_16);
+                log_boxes(ui, short);
+            });
+        }
+        "dialog-tall" | "dialog-tall-bottom" => {
+            tall_dialog(ui.ctx(), name == "dialog-tall-bottom");
+        }
+        "dialog-wide" => {
+            wide_dialog().show(ui.ctx());
+        }
+        _ => {}
+    }
+}
+
+/// A query result's warnings: two (its export to CSV), and four (its export to SQL from MySQL,
+/// past the three shown).
+fn warnings() -> (Vec<Words>, Vec<Words>) {
+    let renamed = |column: &str, written: &str| {
+        Words::from(format!("The result has the column {column} more than once: one of them is written as ")).name(written).plain(".")
+    };
+    let two = vec![renamed("id", "id_2"), Words::from("Some of the tab's settings could not be read; the query ran again without them.")];
+    let four = vec![
+        renamed("id", "id_2"),
+        renamed("name", "name_2"),
+        renamed("total", "total_2"),
+        Words::from(
+            "The values are in the server's own time zone (SYSTEM), which the file cannot name: load it on a session in that zone, or \
+             TIMESTAMP values may load as other instants.",
+        ),
+    ];
+    (two, four)
+}
+
+/// An export of several tables: its format, a header checkbox, the tables and the folder; at
+/// 640 by 420 its body scrolls (scrolled to its end when `end`).
+fn tall_dialog(ctx: &egui::Context, end: bool) {
+    use super::check_list::{CheckList, Item};
+    let items: Vec<Item<'_>> = CHECK_NAMES.iter().map(|name| Item { schema: None, name }).collect();
+    let mut ticked = vec![true; CHECK_NAMES.len()];
+    let (mut format, mut header, mut folder) = (0, true, "~/Downloads/public-2026-12-05-1432".to_owned());
+    let formats = [(0, "CSV"), (1, "JSON"), (2, "SQL")];
+    let small = ctx.content_rect().height() < 480.0;
+    Dialog::new(egui::Id::new("showcase-tall-dialog"), "Export tables")
+        .text(Words::from("One file per table from ").name("public").plain(", into a folder."))
+        .body(|ui, _| {
+            super::input::label(ui, "Format", |_| {});
+            ui.add(Segmented::caps(&mut format, &formats));
+            ui.add(Checkbox::new(&mut header, "Header row"));
+            let rows = if small { crate::theme::size::CHECK_LIST_SHORT_ROWS } else { crate::theme::size::CHECK_LIST_ROWS };
+            CheckList::new("showcase-tall", "Tables", &items, &mut ticked).rows(rows).show(ui);
+            Field::new("Folder", Input::data(&mut folder)).show(ui);
+            if end {
+                ui.scroll_to_cursor_animation(Some(Align::BOTTOM), egui::style::ScrollAnimation::none());
+            }
+        })
+        .buttons([Button::primary("Export", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+        .show(ctx);
+}
+
+/// A wide dialog: a tool's failure, its command and output to read.
+fn wide_dialog() -> Dialog<'static> {
+    Dialog::new(egui::Id::new("showcase-wide-dialog"), "The export failed")
+        .text(
+            Words::from("").name("pg_dump").plain(" 18.7 stopped: the server closed the connection while it read ").name("public.orders").plain("."),
+        )
+        .body(|ui, _| {
+            let mut command = "pg_dump --format=custom --file=shop-2026-12-05-1432.dump --host=pg14 --username=postgres shop".to_owned();
+            Field::new("Command", Input::data(&mut command)).show(ui);
+        })
+        .wide()
+        .buttons([Button::primary("Copy all", "dialog-ok"), Button::outline("Close", "dialog-cancel")])
+}
+
+/// The names the check lists show: a schema's tables, one with capitals.
+const CHECK_NAMES: [&str; 12] =
+    ["customers", "dealers", "events", "Invoices", "line_items", "orders", "payments", "prices", "products", "refunds", "shipments", "users"];
+const CHECK_LIST_W: f32 = 280.0;
+
+/// Check lists none ticked, mixed and all ticked, then one in its 3-row form.
+fn check_lists(ui: &mut Ui) {
+    use super::check_list::{CheckList, Item};
+    let items: Vec<Item<'_>> = CHECK_NAMES.iter().map(|name| Item { schema: Some("public"), name }).collect();
+    let mixed: Vec<bool> = (0..CHECK_NAMES.len()).map(|i| i % 4 == 1).collect();
+    for (salt, ticked, rows) in [
+        ("none", vec![false; CHECK_NAMES.len()], crate::theme::size::CHECK_LIST_ROWS),
+        ("mixed", mixed.clone(), crate::theme::size::CHECK_LIST_ROWS),
+        ("all", vec![true; CHECK_NAMES.len()], crate::theme::size::CHECK_LIST_ROWS),
+        ("short", mixed, crate::theme::size::CHECK_LIST_SHORT_ROWS),
+    ] {
+        let mut ticked = ticked;
+        ui.allocate_ui_with_layout(vec2(CHECK_LIST_W, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(CHECK_LIST_W);
+            CheckList::new(("showcase", salt), "Tables", &items, &mut ticked).rows(rows).show(ui);
+        });
+    }
+}
+
+/// The EXPORT cell side by side as a bar has it: ready, then running at 0 %, at 41 %, with no
+/// total, and icon-only at 41 %.
+fn running_cells(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let export = || BarButton::label(Icon::Export, "Export");
+    ui.add(export().divider(false));
+    for share in [Some(0.0), Some(0.41), None] {
+        ui.add(export().running(share));
+    }
+    ui.add(export().words(false).running(Some(0.41)));
+}
+
+/// A schema and a table the tree started an export from, running.
+fn running_rows(ui: &mut Ui) {
+    let row = |level, kind, name| TreeRow {
+        level,
+        kind,
+        name,
+        right: None,
+        open: Some(false),
+        selected: false,
+        focused: false,
+        chevron_focused: false,
+        hovered: false,
+        running: true,
+    };
+    for drawn in [row(0, TreeKind::Schema, "shop"), row(1, TreeKind::Relation(RelKind::Table), "orders")] {
+        let (rect, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, TREE_ROW_H), Sense::hover());
+        drawn.paint(ui, rect);
+    }
+}
+
+/// The import page's same-key choice before a choice: no segment chosen.
+const SAME_KEY: [(Option<u8>, &str); 3] = [(Some(0), "Stop"), (Some(1), "Update"), (Some(2), "Skip")];
+
+/// The same-key choice with nothing chosen; a FROM column with its error edge, closed and focused, with the
+/// field's error line under it.
+fn small_states(ui: &mut Ui) {
+    let focused = Look { focused: true, ..Look::default() };
+    ui.spacing_mut().item_spacing.y = SPACE_4;
+    super::input::label(ui, "Same key", |_| {});
+    ui.add(Segmented::caps(&mut None, &SAME_KEY));
+    ui.add_space(SPACE_16);
+    super::input::label(ui, "From", |_| {});
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = ROW_GAP;
+        Dropdown::new("showcase-from", "unit_price").width(INPUT_W).error(true).show(ui, |_| ());
+        Dropdown::new("showcase-from-focus", "unit_price").width(INPUT_W).error(true).look(focused).show(ui, |_| ());
+    });
+    let t = tokens(ui.ctx());
+    ui.add(Label::new(Text::Small.rich_as_written("price needs a value: choose a column or a default.").color(t.danger)));
+}
+
+const LOG_BOX_W: f32 = 400.0;
+
+/// Log boxes: a short output, a long one opened at its first error line, a cut one; 6 lines tall
+/// when `short`.
+fn log_boxes(ui: &mut Ui, short: bool) {
+    use super::log_box::{Line, LogBox};
+    let tables = ["customers", "dealers", "events", "invoices", "line_items", "orders", "payments", "prices", "products", "refunds"];
+    let dumping: Vec<String> = tables.iter().map(|t| format!("pg_dump: dumping contents of table \"public.{t}\"")).collect();
+    let few: Vec<Line<'_>> = dumping.iter().take(4).map(|l| Line::Text(l)).collect();
+    let error = "pg_dump: error: could not write to output file: No space left on device (wrote 1,048,576 of 2,097,152 bytes)";
+    let mut long: Vec<Line<'_>> = dumping.iter().map(|l| Line::Text(l)).collect();
+    long.extend(dumping.iter().map(|l| Line::Text(l)));
+    let at = long.len();
+    long.push(Line::Text(error));
+    long.push(Line::Text("pg_dump: removing the unfinished file"));
+    let mut cut: Vec<Line<'_>> = dumping.iter().take(5).map(|l| Line::Text(l)).collect();
+    cut.push(Line::Cut(9_312));
+    cut.extend(dumping.iter().skip(5).map(|l| Line::Text(l)));
+    for (salt, lines, open_at) in [("few", &few, None), ("long", &long, Some(at)), ("cut", &cut, None)] {
+        ui.allocate_ui_with_layout(vec2(LOG_BOX_W, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(LOG_BOX_W);
+            let mut b = LogBox::new(("showcase", salt), lines);
+            if short {
+                b = b.short();
+            }
+            if let Some(at) = open_at {
+                b = b.open_at(at);
+            }
+            b.show(ui);
+        });
+    }
+}
+
+/// A transfer in each of its looks: items counted with the object, a share, committing,
+/// cleaning up.
+fn transfers() -> [Activity; 4] {
+    let s = Duration::from_millis;
+    let t = |share, object: Option<&str>, step, stopping, elapsed| Transfer {
+        elapsed: Some(s(elapsed)),
+        share,
+        object: object.map(str::to_owned),
+        step,
+        stopping,
+        sentence: String::new(),
+    };
+    [
+        Activity::Exporting(t(Some(Share::Items { done: 12, total: 48 }), Some("public.orders"), None, false, 72_400)),
+        Activity::Exporting(t(Some(Share::Part(0.41)), Some("select o.id, c.name from shop.orders o"), None, false, 42_000)),
+        Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Committing), false, 130_300)),
+        Activity::Importing(t(Some(Share::Part(1.0)), None, Some(Step::Cleaning), false, 132_100)),
+    ]
 }
 
 /// The Grid section's columns: the row numbers, then each column's width, name, type, key and
@@ -349,6 +631,7 @@ fn sidebar_rows(ui: &mut Ui) {
         focused: false,
         chevron_focused: false,
         hovered: false,
+        running: false,
     };
     let table = |name| row(1, rel(RelKind::Table), name, None, Some(false));
     let tree = [
@@ -364,11 +647,12 @@ fn sidebar_rows(ui: &mut Ui) {
         TreeRow { hovered: true, ..table("payments") },
         TreeRow { selected: true, ..table("shipments") },
         TreeRow { focused: true, ..table("users") },
+        TreeRow { running: true, ..table("vendors") },
         row(0, TreeKind::System, "System schemas", None, Some(false)),
     ];
     section(
         ui,
-        "tree/row: schema open, table, table open with its columns (primary key, plain, foreign key), view, materialized view, hover, selected, focus, schema",
+        "tree/row: schema open, table, table open with its columns (primary key, plain, foreign key), view, materialized view, hover, selected, focus, running, schema",
         SPACE_8,
         |ui| {
             list(ui, SIDEBAR_W, TREE_ROW_H, tree.len(), |ui, i, rect| {
@@ -601,7 +885,7 @@ fn value_panels(ui: &mut Ui) {
 /// The Error band section's bands: 840 wide, 12 apart.
 const BAND_W: f32 = 840.0;
 const BANDS_APART: f32 = 12.0;
-const NO_BAND: Band<'static> = Band { heading: "", position: None, message: "", detail: None, hint: None, note: None, actions: &[] };
+const NO_BAND: Band<'static> = Band { heading: "", position: None, message: "", detail: None, hint: None, note: None, actions: &[], one_line: false };
 /// ROLLBACK, under a failed transaction's band.
 const ROLLBACK_ACTION: [Action<'static>; 1] = [Action { label: "Rollback", enabled: true, hover: crate::query_tab::ROLLBACK_HOVER }];
 const BAND_TOTL: &str = "column o.totl does not exist";
@@ -917,6 +1201,7 @@ fn wait_tree(ui: &mut Ui, rows: bool) {
             focused: false,
             chevron_focused: false,
             hovered: false,
+            running: false,
         };
         let tree = [
             TreeRow { level: 0, kind: TreeKind::Schema, open: Some(true), ..table("shop") },
@@ -986,6 +1271,8 @@ fn bars(ui: &mut Ui) {
     });
     results(ui);
     table_tab_bars(ui);
+    // Its spinners repaint: down here, out of the view of tests that scroll the top part still.
+    section(ui, "button/bar running: EXPORT ready; running at 0 %, at 41 %, with no total; icon-only at 41 %", SPACE_8, running_cells);
     sidebar_header(ui);
     let shop = |colour| Connection { name: "Shop live", colour, own: true };
     let stack = |ui: &mut Ui, rows: Vec<(Connection<'static>, Facts<'static>, Option<Activity>)>| {
@@ -1025,9 +1312,9 @@ fn bars(ui: &mut Ui) {
                     (
                         red,
                         Facts { link: link("Encrypted, certificate checked"), ..at(&PG14) },
-                        Some(Activity::Exporting { elapsed: Some(s(12_400)) }),
+                        Some(Activity::Exporting(Transfer { elapsed: Some(s(12_400)), ..Transfer::default() })),
                     ),
-                    (red, at(&TUNNEL), Some(Activity::Importing { elapsed: Some(s(3900)) })),
+                    (red, at(&TUNNEL), Some(Activity::Importing(Transfer { elapsed: Some(s(3900)), ..Transfer::default() }))),
                     (red, at(&SHOP_FILE), Some(Activity::Job { text: Words::from("Counting rows"), elapsed: s(1200), cancel: true })),
                 ],
             );
@@ -1058,6 +1345,29 @@ fn bars(ui: &mut Ui) {
                     let facts = Facts { address: Some(&LONG_PATH), read_only: true, ..Facts::default() };
                     status::bar(ui, &shop(ConnectionColor::Red), &facts, None, |_| {});
                 });
+            });
+        },
+    );
+    transfer_bars(ui);
+}
+
+/// The status bar's transfers ([`transfers`]), each on a bar as wide as the showcase's and on one
+/// 640 wide (the smallest window), where the object gives way, then the share.
+fn transfer_bars(ui: &mut Ui) {
+    section(
+        ui,
+        "status/transfer: share, object, timer, CANCEL; 41% and a statement; committing (CANCEL off); cleaning up; then at 640 wide",
+        SPACE_8,
+        |ui| {
+            let facts = Facts { address: Some(&PG14), server: Some("PostgreSQL 14.24"), ..Facts::default() };
+            let shop = Connection { name: "Shop live", colour: ConnectionColor::Blue, own: true };
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = STATUS_APART;
+                for width in [STATUS_W, SMALL_WINDOW_W] {
+                    for activity in transfers() {
+                        ui.allocate_ui(vec2(width, SLIM_BAR_H), |ui| status::bar(ui, &shop, &facts, Some(&activity), |_| {}));
+                    }
+                }
             });
         },
     );
@@ -1478,6 +1788,14 @@ fn too_many_tabs() -> Vec<Tab<'static>> {
 /// 32 between rows.
 fn dialogs(ui: &mut Ui) {
     let focused = Look { focused: true, ..Look::default() };
+    section(
+        ui,
+        "dialog wide: 640, or the window less 16 either side; a tall body scrolls between the text and the buttons (scenes dialog-tall, dialog-wide)",
+        SPACE_8,
+        |ui| {
+            wide_dialog().in_place(ui);
+        },
+    );
     let id = |n: &str| egui::Id::new("showcase-dialog").with(n);
     let cancel = Button::outline("Cancel", "dialog-cancel");
     section(ui, "dialog: database password, fill from URL with an error, close anyway, delete connection", SPACE_8, |ui| {
@@ -1785,13 +2103,15 @@ fn inputs(ui: &mut Ui) {
 fn choices(ui: &mut Ui) {
     let hovered = Look { hovered: true, ..Look::default() };
     let focused = Look { focused: true, ..Look::default() };
-    section(ui, "dropdown: default, focus, disabled", SPACE_8, |ui| {
+    section(ui, "dropdown: default, focus, disabled, error, error focused", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;
         Dropdown::new("showcase-dropdown", "equals (=)").width(INPUT_W).show(ui, |_| ());
         Dropdown::new("showcase-dropdown-focus", "equals (=)").width(INPUT_W).look(focused).show(ui, |_| ());
         ui.add_enabled_ui(false, |ui| Dropdown::new("showcase-dropdown-off", "equals (=)").width(INPUT_W).show(ui, |_| ()));
+        Dropdown::new("showcase-dropdown-error", "unit_price").width(INPUT_W).error(true).show(ui, |_| ());
+        Dropdown::new("showcase-dropdown-error-focus", "unit_price").width(INPUT_W).error(true).look(focused).show(ui, |_| ());
     });
-    section(ui, "checkbox: on, off, on disabled, off disabled, on focus, off focus", SPACE_8, |ui| {
+    section(ui, "checkbox: on, off, on disabled, off disabled, on focus, off focus, mixed", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_24;
         for (mut on, enabled, look) in [
             (true, true, None),
@@ -1804,12 +2124,24 @@ fn choices(ui: &mut Ui) {
             let c = Checkbox::new(&mut on, "Read-only");
             ui.add_enabled(enabled, if let Some(look) = look { c.look(look) } else { c });
         }
+        let mut off = false;
+        ui.add(Checkbox::new(&mut off, "All").mixed(true));
+    });
+    section(ui, "check list: none ticked, mixed, all ticked (6 rows, the names scroll under All); the 3-row form of a small window", SPACE_8, |ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_24;
+        check_lists(ui);
+    });
+    section(ui, "log box: a short output; a long one opened at its first error line; a cut one", SPACE_8, |ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_24;
+        log_boxes(ui, false);
     });
     let views = [(0, "Data"), (1, "Structure")];
     let modes = [(0, "disable"), (1, "prefer"), (2, "require"), (3, "verify-ca"), (4, "verify-full")];
     let three = [(3, "verify-ca"), (4, "verify-full"), (1, "prefer")];
-    section(ui, "segmented caps, 2 segments", SPACE_8, |ui| {
+    section(ui, "segmented caps, 2 segments; over a choice not made yet", SPACE_8, |ui| {
+        ui.spacing_mut().item_spacing.x = ROW_GAP;
         ui.add(Segmented::caps(&mut 0, &views));
+        ui.add(Segmented::caps(&mut None, &SAME_KEY));
     });
     section(ui, "segmented small, 3 and 5 segments", SPACE_8, |ui| {
         ui.spacing_mut().item_spacing.x = ROW_GAP;

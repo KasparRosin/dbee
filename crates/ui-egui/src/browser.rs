@@ -40,9 +40,17 @@ const MAX_ADDRESS: usize = 2048;
 /// clipboard, which by later may hold something newer.
 pub(crate) const TOLD_WITHIN: Duration = Duration::from_secs(3);
 
+/// What a [`Browser`] is handed, in place of a page's address, to show a file in its folder (an
+/// export's OPEN FOLDER): this, then the file's whole path. The system's opener does it with
+/// [`show_in_folder`]; a test's stand-in only keeps it, so no test starts a program.
+pub const FOLDER: &str = "folder:";
+
 /// The desktop's opener.
 pub fn system() -> Browser {
     Arc::new(|url, failed| {
+        if let Some(path) = url.strip_prefix(FOLDER) {
+            return show_in_folder(std::path::Path::new(path), failed);
+        }
         let (program, before): (&str, &[&str]) = if cfg!(target_os = "macos") {
             // Its place is fixed, so `PATH` is not asked.
             ("/usr/bin/open", &[])
@@ -70,8 +78,61 @@ fn start(program: &str, before: &[&str], url: &str, failed: LateFailure) -> Resu
     if !plain_page(url) {
         return Err("it is not a web page's address".into());
     }
+    launch(program, before, std::ffi::OsStr::new(url), failed)
+}
+
+/// Shows the file at `path` in the desktop's file manager (an export's OPEN FOLDER): selected
+/// where the system can (macOS `open -R`, Windows `explorer /select,`), else its folder opened
+/// (`xdg-open` on Linux and FreeBSD, [`folder_target`]), started as a page's opener is, with no
+/// shell. Only a whole path in a folder that is there is passed on.
+fn show_in_folder(path: &std::path::Path, failed: LateFailure) -> Result<(), String> {
+    if !path.is_absolute() || !path.parent().is_some_and(std::path::Path::is_dir) {
+        return Err("its folder is not there".into());
+    }
+    if cfg!(target_os = "macos") {
+        launch("/usr/bin/open", &["-R"], path.as_os_str(), failed)
+    } else if cfg!(windows) {
+        let mut select = std::ffi::OsString::from("/select,");
+        select.push(path.as_os_str());
+        // Explorer ends in failure even when it showed the file: its ending says nothing.
+        drop(failed);
+        launch("explorer", &[], &select, Box::new(|_| {}))
+    } else {
+        let Some(target) = folder_target(path) else { return Err("its folder is not there".into()) };
+        launch("xdg-open", &[], &target, failed)
+    }
+}
+
+/// What `xdg-open` is handed to open `path` when it is a folder (several tables' files), else the
+/// folder holding it: a `file://` address ending in `/`, every byte but letters, digits and
+/// `-._~/` written as `%XX`. The ending `/` names a folder, so a folder swapped for a file after
+/// it was looked at fails to open rather than opening that file with its handler.
+fn folder_target(path: &std::path::Path) -> Option<std::ffi::OsString> {
+    use std::fmt::Write as _;
+    let folder = if path.is_dir() { path } else { path.parent()? };
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(folder.as_os_str());
+    #[cfg(not(unix))]
+    let bytes = folder.to_str()?.as_bytes();
+    let mut address = String::from("file://");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            address.push(char::from(b));
+        } else {
+            let _ = write!(address, "%{b:02X}");
+        }
+    }
+    if !address.ends_with('/') {
+        address.push('/');
+    }
+    Some(address.into())
+}
+
+/// Starts `program` with `before` and then `what` as its arguments, through no shell, and waits
+/// for it on a thread of its own (see the module docs).
+fn launch(program: &str, before: &[&str], what: &std::ffi::OsStr, failed: LateFailure) -> Result<(), String> {
     let mut command = Command::new(program);
-    command.args(before).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.args(before).arg(what).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Away from the folder dbee was started in, where a file of the address's name could be
     // taken for the page, and out of dbee's process group (see the module docs).
     #[cfg(unix)]
@@ -87,16 +148,16 @@ fn start(program: &str, before: &[&str], url: &str, failed: LateFailure) -> Resu
             Ok(status) => format!("`{program}` ended with {status}"),
             // How it ended is not known (the system took it, where dbee's starter left child
             // exits ignored): no reason to say the page did not open.
-            Err(e) => return log::warn!("opening a page: `{program}` could not be waited for: {e}"),
+            Err(e) => return log::warn!("opening: `{program}` could not be waited for: {e}"),
         };
-        log::warn!("opening a page: {why}");
+        log::warn!("opening: {why}");
         if started.elapsed() <= TOLD_WITHIN {
             failed(why);
         }
     });
     if let Err(e) = waiting {
         // The opener runs; only nobody waits for it.
-        log::warn!("opening a page: no thread to wait for the opener: {e}");
+        log::warn!("opening: no thread to wait for the opener: {e}");
     }
     Ok(())
 }
@@ -114,6 +175,31 @@ mod tests {
     use super::*;
 
     const PAGE: &str = "https://github.com/KasparRosin/dbee/releases/tag/v0.3.2";
+
+    #[test]
+    fn a_folder_is_shown_only_for_a_whole_path_whose_folder_is_there() {
+        let never = || -> LateFailure { Box::new(|why| panic!("no opener was started, yet it failed: {why}")) };
+        assert!(show_in_folder(std::path::Path::new("orders.csv"), never()).is_err(), "not a whole path");
+        assert!(show_in_folder(std::path::Path::new("/no/such/folder/orders.csv"), never()).is_err(), "no such folder");
+    }
+
+    /// A folder (several tables' files) opens itself, a file its folder; either goes as a
+    /// `file://` address ending in `/`, which no opener takes for a file of that name.
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_is_opened_as_a_file_address_ending_in_a_slash() {
+        let root = std::env::temp_dir().join(format!("dbee-folder-target-{}", std::process::id()));
+        let folder = root.join("shop 50% é");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("orders.csv");
+        std::fs::write(&file, "id\n").unwrap();
+        let mut want = std::ffi::OsString::from("file://");
+        want.push(root.as_os_str());
+        want.push("/shop%2050%25%20%C3%A9/");
+        assert_eq!(folder_target(&folder), Some(want.clone()), "the folder itself");
+        assert_eq!(folder_target(&file), Some(want), "a file's folder");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn only_a_plain_web_pages_address_is_one() {

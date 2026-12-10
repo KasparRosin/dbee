@@ -1,0 +1,33 @@
+[package]
+name = "dbee-dump"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "dbee whole-database export and import with each engine's own tools (L4): finding the tools and picking the version, their TLS options, and starting them"
+
+[lints]
+workspace = true
+
+[dependencies]
+dbee-config = { workspace = true }
+# The inspection knows dbee's own SQL file of rows by its first and last lines.
+dbee-sql = { workspace = true }
+# `.sql.gz` dump files, read by content; the default Rust backend (miniz_oxide), no C library.
+flate2 = "1.1"
+# The key of the `\restrict` psql runs a plain dump behind: from the system's random source.
+getrandom = { workspace = true }
+# `Cause` goes on the wire as `toolFailed.known`.
+serde = { workspace = true }
+
+# SIGTERM to a tool on cancel, so it can end its server session, and the user id a tool's owner is checked against: std
+# has no call for them and the crate has no `unsafe`.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["process", "std"] }
+
+[dev-dependencies]
+dbee-testkit = { workspace = true }
+proptest = { workspace = true }

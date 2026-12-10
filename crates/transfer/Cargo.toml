@@ -1,0 +1,19 @@
+[package]
+name = "dbee-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "dbee export and import with dbee's own code (L4): rows streamed from a connection into a file"
+
+[lints]
+workspace = true
+
+[dependencies]
+dbee-core = { workspace = true }
+dbee-driver = { workspace = true }
+dbee-sql = { workspace = true }
+tokio = { workspace = true }

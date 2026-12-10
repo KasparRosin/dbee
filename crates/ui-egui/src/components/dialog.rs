@@ -6,12 +6,24 @@
 //! names in it in `data`, wrapping); 20 under that its body (a field, a checkbox: whatever the screen puts there, 12
 //! apart); 20 under that its buttons, the first on the right, 8 apart, each at least 80 wide.
 //! The buttons are drawn from the left, so Tab reaches them in the order they read.
+//!
+//! A dialog is 440 wide, or wide ([`Dialog::wide`]): 640, or the window less 16 either side when
+//! that is narrower. When the card would pass the window's bottom (less 16), its body scrolls
+//! between the text and the buttons, which are always drawn; a 1 px `raised_line` marks each end of the
+//! scrolling body then, and the control the keyboard reaches is scrolled into view. A scrolling body
+//! scrolls by the wheel and by keys: Page Down and Page Up from anywhere in the dialog, and the arrows,
+//! Home and End once Tab has reached the body itself (after its last control, before the buttons;
+//! a 2 px `ink` box marks it then).
 
-use egui::{Align, Align2, Context, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, Response, Stroke, Ui, vec2};
+use egui::{
+    Align, Align2, Context, CornerRadius, EventFilter, Frame, Id, Key, Label, Layout, Margin, Modal, Modifiers, Response, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, vec2,
+};
 
 use super::button::BoxButton;
 use crate::theme::size::{
-    BUTTON_H, DIALOG_BODY_GAP, DIALOG_BUTTON_GAP, DIALOG_BUTTON_MIN_W, DIALOG_GAP, DIALOG_HEAD_GAP, DIALOG_PAD, DIALOG_W, RADIUS_FLOAT,
+    BUTTON_H, DIALOG_BODY_GAP, DIALOG_BUTTON_GAP, DIALOG_BUTTON_MIN_W, DIALOG_GAP, DIALOG_HEAD_GAP, DIALOG_MARGIN, DIALOG_PAD, DIALOG_W,
+    DIALOG_WIDE_W, FOCUS_W, RADIUS_FLOAT,
 };
 use crate::theme::{Text, Tokens, Words, float_shadow, tokens};
 
@@ -20,6 +32,8 @@ const EDGE: f32 = 1.0;
 /// How far down the window a dialog's top sits: this share of the window's height, at most `TOP`.
 const TOP_SHARE: f32 = 0.18;
 const TOP: f32 = 140.0;
+/// How far an arrow key scrolls a dialog's body; a page is the body's view less this.
+const KEY_STEP: f32 = 40.0;
 
 /// How a dialog's button looks: the main answer (`ink`), a destructive one (`danger`), or the
 /// others (an outline: Cancel).
@@ -77,6 +91,10 @@ pub struct Shown {
     pub text: Option<Response>,
     /// Each button as drawn (on or off as the body left it), in the order given.
     pub buttons: Vec<(Button, Response)>,
+    /// Enter was pressed for the main button ([`Dialog::enter_presses_main`]).
+    pub entered: bool,
+    /// The scrolling body itself, which the keyboard can reach, while the body scrolls.
+    pub body: Option<Response>,
 }
 
 type Body<'a> = Box<dyn FnOnce(&mut Ui, &mut [Button]) + 'a>;
@@ -88,11 +106,32 @@ pub struct Dialog<'a> {
     text: Option<Words>,
     body: Option<Body<'a>>,
     buttons: Vec<Button>,
+    wide: bool,
+    enter: bool,
 }
 
 impl<'a> Dialog<'a> {
     pub fn new(id: Id, title: &'a str) -> Dialog<'a> {
-        Dialog { id, title, text: None, body: None, buttons: Vec::new() }
+        Dialog { id, title, text: None, body: None, buttons: Vec::new(), wide: false, enter: false }
+    }
+
+    /// Enter presses the main button from anywhere in the dialog but a focused button (which
+    /// takes Enter itself) or an open list (which picks with it): [`Shown::entered`]. The body
+    /// never sees that Enter, so a choice or a check box does not act on it.
+    pub fn enter_presses_main(mut self) -> Dialog<'a> {
+        self.enter = true;
+        self
+    }
+
+    /// Wide: [`DIALOG_WIDE_W`], or the window less [`DIALOG_MARGIN`] either side when that is
+    /// narrower (a tool's output).
+    pub fn wide(mut self) -> Dialog<'a> {
+        self.wide = true;
+        self
+    }
+
+    fn width(&self, window: f32) -> f32 {
+        if self.wide { DIALOG_WIDE_W.min(window - 2.0 * DIALOG_MARGIN).max(DIALOG_W.min(window)) } else { DIALOG_W }
     }
 
     /// The words under the title.
@@ -116,19 +155,28 @@ impl<'a> Dialog<'a> {
 
     /// Shows it over the scrim, centred near the top of the window.
     pub fn show(self, ctx: &Context) -> Shown {
+        // Taken before the body draws, so no field, choice, check box or row in it acts on it.
+        let entered = self.enter
+            && !egui::Popup::is_any_open(ctx)
+            && !super::button::button_has_focus(ctx)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let t = tokens(ctx);
         let window = ctx.content_rect();
         // A fixed top left corner: egui's first frame of it (its sizing pass) puts every widget
         // where the frames after it do, so a click on a rect from `ui.inspect` lands.
-        let corner = vec2(((window.width() - DIALOG_W) / 2.0).max(0.0), (window.height() * TOP_SHARE).min(TOP));
+        let width = self.width(window.width());
+        let corner = vec2(((window.width() - width) / 2.0).max(0.0), (window.height() * TOP_SHARE).min(TOP));
         // The sizing pass lays the content out in the default size: all the height below the
         // corner, so no row gets less room than in the frames after it.
         let below = (window.height() - corner.y).max(1.0);
+        // The card ends at least this far above the window's bottom; past that its body scrolls.
+        let most = (below - DIALOG_MARGIN).max(1.0);
         // No fade-in: a screenshot right after a dialog opens shows it as it is.
-        let area = Modal::default_area(self.id).anchor(Align2::LEFT_TOP, corner).default_size(vec2(DIALOG_W, below)).fade_in(false);
+        let area = Modal::default_area(self.id).anchor(Align2::LEFT_TOP, corner).default_size(vec2(width, below)).fade_in(false);
         let cancel = self.buttons.len().checked_sub(1);
-        let modal = Modal::new(self.id).area(area).frame(frame(t)).backdrop_color(t.scrim).show(ctx, |ui| self.content(ui));
+        let modal = Modal::new(self.id).area(area).frame(frame(t)).backdrop_color(t.scrim).show(ctx, |ui| self.content(ui, width, most));
         let mut shown = modal.inner;
+        shown.entered = entered;
         // A click on the scrim (the modal's backdrop) does nothing.
         let escape = || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if shown.pressed.is_none() && modal.is_top_modal && !modal.any_popup_open && escape() {
@@ -137,16 +185,19 @@ impl<'a> Dialog<'a> {
         shown
     }
 
-    /// Draws it where `ui` puts it, with no scrim (the showcase).
+    /// Draws it where `ui` puts it, with no scrim and room for all of it (the showcase).
     pub fn in_place(self, ui: &mut Ui) -> Shown {
         let t = tokens(ui.ctx());
-        frame(t).show(ui, |ui| self.content(ui)).inner
+        let width = self.width(ui.ctx().content_rect().width());
+        frame(t).show(ui, |ui| self.content(ui, width, f32::INFINITY)).inner
     }
 
-    fn content(self, ui: &mut Ui) -> Shown {
-        let Dialog { title, text, body, mut buttons, .. } = self;
-        let width = inside_width();
+    /// Its content in a card `card` wide and at most `most` tall: the body scrolls past that.
+    fn content(self, ui: &mut Ui, card: f32, most: f32) -> Shown {
+        let Dialog { id, title, text, body, mut buttons, .. } = self;
+        let width = inside_width(card);
         ui.set_width(width);
+        let top = ui.cursor().top();
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add(Label::new(Text::Title.rich_as_written(title)).wrap());
@@ -154,25 +205,114 @@ impl<'a> Dialog<'a> {
                 ui.add_space(DIALOG_HEAD_GAP);
                 ui.add(Label::new(words.job(tokens(ui.ctx()).text)).wrap())
             });
+            let mut keys = None;
             if let Some(body) = body {
                 ui.add_space(DIALOG_GAP);
-                ui.scope(|ui| {
+                // What is left for the body once the head above it, the buttons and the
+                // card's padding and edges have their room.
+                let fixed = (ui.cursor().top() - top) + DIALOG_GAP + BUTTON_H + 2.0 * (f32::from(DIALOG_PAD) + EDGE);
+                let room = (most - fixed).max(BUTTON_H);
+                let t = tokens(ui.ctx());
+                // A scroll the body asks for (a control brought into view, a key) shows in the
+                // next frame. egui steps an animated one only after it has placed the content,
+                // so the controls would stay put for that frame and move in the one after,
+                // whatever the animation, `ScrollAnimation::none()` too.
+                let mut area = ScrollArea::vertical().id_salt(id.with("body")).max_height(room).auto_shrink([false, true]).animated(false);
+                // egui lays the card out in the size it had in the frame before, which would
+                // give a body that grows only the gap and the buttons' row more a frame: the
+                // body takes its room, or its content when that is shorter, in every frame. In
+                // place there is no limit to take.
+                if room.is_finite() {
+                    area = area.min_scrolled_height(room);
+                }
+                let scrolled = area.show(ui, |ui| {
+                    ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = DIALOG_BODY_GAP;
                     body(ui, &mut buttons);
+                    // The body as a stop of Tab, after its controls, while it scrolls (as it did
+                    // in the frame before): the arrows, Home and End scroll it then.
+                    let scrolls = ui.data(|d| d.get_temp::<bool>(id.with("scrolls"))).unwrap_or(false);
+                    keys = scrolls.then(|| {
+                        let r = ui.interact(ui.clip_rect(), id.with("body-keys"), Sense::focusable_noninteractive());
+                        by_keys(ui, &r);
+                        r
+                    });
+                    // The control the keyboard just reached is scrolled into view (egui leaves it
+                    // where it is). Not in a frame with a press: reading a response then gives up
+                    // the keyboard (egui's click-elsewhere rule), so a field focused in the frame
+                    // of the click that opened the dialog would lose it; and a click lands on
+                    // what is in view anyway.
+                    let kept = id.with("focus");
+                    let focused = ui.memory(|m| m.focused());
+                    let pressed = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
+                    if ui.data(|d| d.get_temp::<Option<Id>>(kept)) != Some(focused) {
+                        ui.data_mut(|d| d.insert_temp(kept, focused));
+                        let reached = focused.filter(|_| !pressed).and_then(|f| ui.ctx().read_response(f));
+                        if let Some(r) = reached.filter(|r| ui.min_rect().contains_rect(r.rect)) {
+                            ui.scroll_to_rect(r.rect, None);
+                        }
+                    }
                 });
+                let view = scrolled.inner_rect;
+                let scrolls = scrolled.content_size.y > view.height() + 0.5;
+                ui.data_mut(|d| d.insert_temp(id.with("scrolls"), scrolls));
+                if scrolls {
+                    let line = Stroke::new(EDGE, t.raised_line);
+                    ui.painter().hline(view.x_range(), view.top() - 0.5, line);
+                    ui.painter().hline(view.x_range(), view.bottom() + 0.5, line);
+                }
+                if keys.as_ref().is_some_and(Response::has_focus) {
+                    ui.painter().rect_stroke(view, CornerRadius::ZERO, Stroke::new(FOCUS_W, t.ink), StrokeKind::Outside);
+                }
             }
             ui.add_space(DIALOG_GAP);
             let drawn = row(ui, &buttons, width);
             let pressed = drawn.iter().position(Response::clicked);
-            Shown { pressed, text, buttons: buttons.into_iter().zip(drawn).collect() }
+            Shown { pressed, text, buttons: buttons.into_iter().zip(drawn).collect(), entered: false, body: keys }
         })
         .inner
     }
 }
 
-/// The width inside the dialog's edge and padding.
-fn inside_width() -> f32 {
-    DIALOG_W - 2.0 * (f32::from(DIALOG_PAD) + EDGE)
+/// Scrolls the body `ui` by keys: Page Down and Page Up while no list is open; the arrows, Home
+/// and End while `keys`, the body itself, has the keyboard (the arrows then scroll, not move the
+/// keyboard to another control).
+fn by_keys(ui: &Ui, keys: &Response) {
+    let page = (ui.clip_rect().height() - KEY_STEP).max(KEY_STEP);
+    let focused = keys.has_focus();
+    if focused {
+        ui.memory_mut(|m| m.set_focus_lock_filter(keys.id, EventFilter { vertical_arrows: true, ..EventFilter::default() }));
+    }
+    let open = egui::Popup::is_any_open(ui.ctx());
+    let dy = ui.input_mut(|i| {
+        let mut dy = 0.0;
+        let mut take = |key: Key, by: f32| {
+            if i.consume_key(Modifiers::NONE, key) {
+                dy += by;
+            }
+        };
+        if !open {
+            take(Key::PageDown, -page);
+            take(Key::PageUp, page);
+        }
+        if focused {
+            take(Key::ArrowDown, -KEY_STEP);
+            take(Key::ArrowUp, KEY_STEP);
+            take(Key::End, f32::NEG_INFINITY);
+            take(Key::Home, f32::INFINITY);
+        }
+        dy
+    });
+    if dy != 0.0 {
+        // Home and End: as far as the body goes.
+        let far = ui.min_rect().height().max(page) * 2.0;
+        ui.scroll_with_delta_animation(vec2(0.0, dy.clamp(-far, far)), egui::style::ScrollAnimation::none());
+    }
+}
+
+/// The width inside a card `card` wide, inside its edge and padding.
+fn inside_width(card: f32) -> f32 {
+    card - 2.0 * (f32::from(DIALOG_PAD) + EDGE)
 }
 
 /// The dialog's card: `raised`, a 1 px `line` edge, corners 4, the shadow; its content 20 inside
@@ -251,6 +391,12 @@ mod tests {
         ThreeButtons,
         Long,
         LongError,
+        /// Ten fields and a checkbox: taller than a small window.
+        Tall,
+        /// A wide dialog.
+        Wide,
+        /// One field, and three more under it once [`Seen::more`] is set.
+        Growing,
     }
 
     const FIVE: [Content; 5] = [Content::Confirm, Content::Field, Content::FieldAndCheckbox, Content::FieldWithError, Content::ThreeButtons];
@@ -270,10 +416,15 @@ mod tests {
         pressed: Vec<usize>,
         /// Clicks on a button behind the scrim.
         behind: usize,
+        /// The tall body's fields: what they hold, and where they are drawn.
+        many: Vec<String>,
+        fields: Vec<Rect>,
+        /// The growing body has its three more fields.
+        more: bool,
     }
 
     fn dialog(ctx: &Context, content: Content, s: &mut Seen) -> Shown {
-        let Seen { typed, save, field, checkbox, line, .. } = s;
+        let Seen { typed, save, field, checkbox, line, many, fields, more, .. } = s;
         let id = Id::new("dialog-test");
         let two = |main: Button| [main, Button::outline("Cancel", "dialog-cancel")];
         let d = match content {
@@ -303,6 +454,36 @@ mod tests {
                     *line = shown.error.map(|r| r.rect);
                 })
                 .buttons(two(Button::primary("Fill", "dialog-ok"))),
+            Content::Tall => Dialog::new(id, "Export table")
+                .text(URL)
+                .body(|ui, _| {
+                    many.resize(10, String::new());
+                    fields.clear();
+                    for (i, typed) in many.iter_mut().enumerate() {
+                        fields.push(
+                            Field::new(
+                                ["Format", "Delimiter", "Header", "Quote", "Escape", "Null", "Dates", "Decimal", "Encoding", "File"][i],
+                                Input::data(typed),
+                            )
+                            .show(ui)
+                            .input
+                            .rect,
+                        );
+                    }
+                    *checkbox = Some(ui.add(Checkbox::new(save, "Open the folder after")).rect);
+                })
+                .buttons(two(Button::primary("Export", "dialog-ok"))),
+            Content::Wide => Dialog::new(id, "pg_dump failed").text(LONG).wide().buttons(two(Button::primary("Copy all", "dialog-ok"))),
+            Content::Growing => Dialog::new(id, "Import database")
+                .text(URL)
+                .body(|ui, _| {
+                    many.resize(if *more { 4 } else { 1 }, String::new());
+                    fields.clear();
+                    for (label, typed) in ["File", "Name", "Owners", "Tool"].into_iter().zip(many.iter_mut()) {
+                        fields.push(Field::new(label, Input::data(typed)).show(ui).input.rect);
+                    }
+                })
+                .buttons(two(Button::primary("Import", "dialog-ok"))),
             Content::ThreeButtons => Dialog::new(id, "Commit the transaction?").text(COMMIT).buttons([
                 Button::primary("Commit", "commit"),
                 Button::outline("Rollback", "rollback"),
@@ -319,8 +500,12 @@ mod tests {
     }
 
     fn open_with(theme: Theme, content: Content, typed: &str) -> Harness<'static, Seen> {
+        open_in(WINDOW, theme, content, typed)
+    }
+
+    fn open_in(window: Vec2, theme: Theme, content: Content, typed: &str) -> Harness<'static, Seen> {
         let mut ready = false;
-        let mut h = Harness::builder().with_size(WINDOW).build_ui_state(
+        let mut h = Harness::builder().with_size(window).build_ui_state(
             move |ui, s: &mut Seen| {
                 if !ready {
                     showcase::prepare(ui.ctx(), theme);
@@ -393,6 +578,7 @@ mod tests {
                     Content::Field | Content::FieldAndCheckbox => "Database password",
                     Content::FieldWithError | Content::LongError => "Fill from URL",
                     Content::ThreeButtons => "Commit the transaction?",
+                    Content::Tall | Content::Wide | Content::Growing => "",
                 };
                 let (_, title_at, colour) = drawn.iter().find(|(w, _, _)| w == title).cloned().unwrap_or_else(|| panic!("{at}: the title"));
                 assert_eq!(colour, t.text, "{at}: the title in text");
@@ -408,6 +594,7 @@ mod tests {
                     Content::Field | Content::FieldAndCheckbox => PASSWORD,
                     Content::FieldWithError | Content::LongError => URL,
                     Content::ThreeButtons => COMMIT,
+                    Content::Tall | Content::Wide | Content::Growing => "",
                 };
                 assert_eq!(font_of(&h, words), Some(Text::Body.font()), "{at}: the text in body");
                 assert_eq!(drawn.iter().find(|(w, _, _)| w == words).map(|(_, _, c)| *c), Some(t.text), "{at}: the text in text");
@@ -470,7 +657,7 @@ mod tests {
                     Content::Field => 186.0,
                     Content::FieldAndCheckbox => 216.0,
                     Content::FieldWithError => 206.0,
-                    Content::Long | Content::LongError => 0.0,
+                    Content::Long | Content::LongError | Content::Tall | Content::Wide | Content::Growing => 0.0,
                 };
                 assert_eq!(outer.height(), height, "{at}: its height");
             }
@@ -602,5 +789,172 @@ mod tests {
         let drawn = flat(&h.output().shapes);
         let r = h.state().buttons[0].1;
         assert!(drawn.iter().any(|sh| matches!(sh, Shape::Rect(x) if x.rect == r && x.fill == t.ink)), "and drawn on: {r:?}");
+    }
+
+    /// The dialog's card as drawn: its 1 px `line` edge with corners 4.
+    fn card(h: &Harness<'_, Seen>, t: &Tokens) -> Rect {
+        let edge = edges(&h.output().shapes).into_iter().find(|e| e.colour == t.line && e.radius == CornerRadius::same(4) && e.width == 1.0);
+        edge.unwrap_or_else(|| panic!("the card")).outer
+    }
+
+    #[test]
+    fn a_tall_body_scrolls_between_the_text_and_the_buttons() {
+        const SMALL: Vec2 = vec2(640.0, 420.0);
+        for (theme, t) in both() {
+            let mut h = open_in(SMALL, theme, Content::Tall, "");
+            h.run();
+            let card = card(&h, &t);
+            assert!(card.bottom() <= SMALL.y - 16.0 + 0.5, "{theme:?}: the card ends 16 above the bottom: {card:?}");
+            assert!(close(card.top(), (SMALL.y * 0.18).min(140.0)), "{theme:?}: its top where it always is: {card:?}");
+            let s = h.state();
+            assert_eq!(s.buttons.len(), 2);
+            for (b, r) in &s.buttons {
+                assert!(card.contains_rect(*r) && close(r.bottom(), card.bottom() - 21.0), "{theme:?}: {} drawn, 20 in: {r:?} in {card:?}", b.label);
+            }
+            let buttons_top = s.buttons[0].1.top();
+            let first = s.fields[0];
+            let last = *s.fields.last().unwrap_or(&Rect::NOTHING);
+            assert!(first.top() > card.top() && first.bottom() < buttons_top, "{theme:?}: the first field shows: {first:?}");
+            assert!(last.top() > buttons_top, "{theme:?}: the last is scrolled out of sight: {last:?}");
+            // Two lines mark the scrolling body's ends.
+            let lines = flat(&h.output().shapes)
+                .into_iter()
+                .filter(
+                    |sh| matches!(sh, Shape::LineSegment { stroke, points } if stroke.color == t.raised_line && (points[0].y - points[1].y).abs() < 0.01),
+                )
+                .count();
+            assert_eq!(lines, 2, "{theme:?}: a line at each end of the body");
+            // Tab through the fields: the one reached is scrolled into view, above the buttons.
+            for _ in 0..12 {
+                h.key_press(Key::Tab);
+                h.run();
+                h.run();
+            }
+            let s = h.state();
+            let focused = h.ctx.memory(|m| m.focused());
+            assert!(focused.is_some(), "{theme:?}: something has the keyboard");
+            let last = *s.fields.last().unwrap_or(&Rect::NOTHING);
+            assert!(
+                last.top() >= first.top() - 0.5 && last.bottom() <= s.buttons[0].1.top() - 20.0 + 0.5,
+                "{theme:?}: the last field scrolled into view: {last:?}"
+            );
+            for (b, r) in &s.buttons {
+                assert!(card.contains_rect(*r), "{theme:?}: {} still drawn", b.label);
+            }
+        }
+    }
+
+    #[test]
+    fn todays_dialogs_keep_their_size_and_no_lines() {
+        for (theme, t) in both() {
+            for content in FIVE {
+                let h = open(theme, content);
+                let card = card(&h, &t);
+                assert!(close(card.width(), 440.0) && close(card.left(), AT.x) && close(card.top(), AT.y), "{theme:?} {content:?}: {card:?}");
+                let lines = flat(&h.output().shapes)
+                    .into_iter()
+                    .filter(|sh| matches!(sh, Shape::LineSegment { stroke, .. } if stroke.color == t.raised_line))
+                    .count();
+                assert_eq!(lines, 0, "{theme:?} {content:?}: no scroll lines when it fits");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_grows_shows_whole_in_the_frame_it_grows() {
+        // egui lays an area out in the size it had in the frame before. Fields that come after
+        // the dialog opened still show whole in the frame they come in, the buttons 20 under
+        // them and no line marking a scrolling body, and nothing moves in the frames after: a
+        // body that fits never scrolls, not even for a frame.
+        const BIG: Vec2 = vec2(1280.0, 800.0);
+        for (theme, t) in both() {
+            let mut h = open_in(BIG, theme, Content::Growing, "");
+            assert_eq!(h.state().fields.len(), 1, "{theme:?}: one field at first");
+            h.state_mut().more = true;
+            h.step();
+            let s = h.state();
+            assert_eq!(s.fields.len(), 4, "{theme:?}: four fields");
+            let (first, last) = (s.fields[0], *s.fields.last().unwrap_or(&Rect::NOTHING));
+            let buttons_top = s.buttons.first().map_or(f32::NAN, |(_, r)| r.top());
+            assert!(
+                close(buttons_top, last.bottom() + 20.0),
+                "{theme:?}: the buttons 20 under the last field in its first frame: {last:?}, {buttons_top}"
+            );
+            let lines = flat(&h.output().shapes)
+                .into_iter()
+                .filter(|sh| matches!(sh, Shape::LineSegment { stroke, .. } if stroke.color == t.raised_line))
+                .count();
+            assert_eq!(lines, 0, "{theme:?}: no scroll lines when it fits");
+            for _ in 0..3 {
+                h.step();
+                let now = h.state().fields.first().copied();
+                assert_eq!(now, Some(first), "{theme:?}: the first field stays where it was");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_dialog_is_640_or_the_window_less_32() {
+        for (window, want) in [(vec2(1280.0, 800.0), 640.0), (vec2(640.0, 420.0), 608.0), (vec2(900.0, 600.0), 640.0)] {
+            let h = open_in(window, Theme::Light, Content::Wide, "");
+            let card = card(&h, &crate::theme::LIGHT);
+            assert!(close(card.width(), want), "{window:?}: {want} wide: {card:?}");
+            assert!(close(card.center().x, window.x / 2.0), "{window:?}: centred: {card:?}");
+        }
+    }
+
+    /// A dialog opened by a click (press and release in one frame, as the control channel clicks)
+    /// whose field asks for the keyboard in that frame keeps it: what is typed next arrives.
+    /// egui gives the keyboard up for a press elsewhere whenever a widget's response is read in
+    /// the press's frame, so the body must not read the field's response then.
+    #[test]
+    fn a_field_focused_in_the_opening_clicks_frame_takes_what_is_typed() {
+        #[derive(Default)]
+        struct S {
+            open: bool,
+            asked: bool,
+            typed: String,
+        }
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(WINDOW).build_ui_state(
+            move |ui, s: &mut S| {
+                if !ready {
+                    showcase::prepare(ui.ctx(), Theme::Light);
+                    ready = true;
+                    return;
+                }
+                if ui.add(BoxButton::outline("Fill from URL")).clicked() {
+                    s.open = true;
+                }
+                if !s.open {
+                    return;
+                }
+                let S { asked, typed, .. } = s;
+                Dialog::new(Id::new("dialog-test"), "Fill from URL")
+                    .body(|ui, _| {
+                        let field = ui.add(Input::data(typed).id(Id::new("dialog-url")));
+                        if !*asked {
+                            field.request_focus();
+                            *asked = true;
+                        }
+                    })
+                    .buttons([Button::primary("Fill", "dialog-ok"), Button::outline("Cancel", "dialog-cancel")])
+                    .show(ui.ctx());
+            },
+            S::default(),
+        );
+        h.run();
+        let at = h.get_by_label("Fill from URL").rect().center();
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.step();
+        assert!(h.state().open, "the click opened it");
+        h.step();
+        h.event(egui::Event::Text("postgres://db/shop".into()));
+        h.run();
+        assert_eq!(h.state().typed, "postgres://db/shop");
     }
 }

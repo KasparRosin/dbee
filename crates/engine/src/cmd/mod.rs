@@ -16,7 +16,10 @@
 
 pub mod app;
 pub mod connection;
+pub mod database;
 pub mod edit;
+pub mod export;
+pub mod import;
 pub mod query;
 pub mod schema;
 pub mod selection;
@@ -75,8 +78,20 @@ impl CommandInfo {
 }
 
 /// Every command table, in menu order. A new command module adds its `SPECS` here.
-const GROUPS: &[&[CommandSpec]] =
-    &[tabs::SPECS, connection::SPECS, schema::SPECS, table::SPECS, edit::SPECS, query::SPECS, selection::SPECS, app::SPECS];
+/// One table per line, so parallel additions merge cleanly.
+const GROUPS: &[&[CommandSpec]] = &[
+    tabs::SPECS,
+    connection::SPECS,
+    schema::SPECS,
+    table::SPECS,
+    edit::SPECS,
+    query::SPECS,
+    selection::SPECS,
+    app::SPECS,
+    export::SPECS,
+    import::SPECS,
+    database::SPECS,
+];
 
 #[cfg(test)]
 fn test_specs() -> &'static [CommandSpec] {
@@ -196,6 +211,54 @@ pub(crate) fn needed_connection(s: &Session, params: &Json) -> Result<Connection
     connection_param(s, params)?.ok_or_else(|| disabled(NOT_CONNECTED))
 }
 
+/// Why a command that writes cannot run on a read-only connection.
+pub const READ_ONLY: &str = "read-only connection";
+
+/// [`needs_db`], on a connection that may write: not read-only, by its settings or the server.
+pub fn writable(s: &Session) -> Result<(), String> {
+    needs_db(s)?;
+    match s.state.connection(Which::Active) {
+        Some(c) if c.info.read_only || c.config.read_only => Err(READ_ONLY.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The `dialog` param: menu-style invocation, which opens the command's dialog and
+/// does nothing else.
+pub(crate) fn dialog_param(params: &Json) -> Result<bool, EngineError> {
+    p::bool_or(params, "dialog", false)
+}
+
+/// Opens the dialog `name` with `data`: what a menu-style invocation does instead of running.
+pub(crate) fn open_dialog(s: &mut Session, name: &'static str, data: Json) -> Result<Outcome, EngineError> {
+    s.ui_requests.push(crate::UiRequest::Dialog { name, data });
+    Ok(Outcome::Done(serde_json::json!({ "dialog": name })))
+}
+
+/// A file or folder param as a transfer takes it ([`p::opt_path`]), checked in an isolated run
+/// against the run's folders (`dbee_driver::allowed_file`): outside them it is a `config` error
+/// naming the path.
+pub(crate) fn transfer_path(s: &Session, params: &Json, key: &str) -> Result<Option<std::path::PathBuf>, EngineError> {
+    let Some(path) = p::opt_path(params, key)? else { return Ok(None) };
+    // Said as what it is, before an isolated run's folder check, which cannot resolve it.
+    if let Some(e) = crate::transfers::name_too_long(&path) {
+        return Err(e);
+    }
+    if let Some(allowed) = s.allowed_dirs.as_deref() {
+        crate::allowed_file(allowed, &path).map_err(|e| EngineError::Db {
+            code: "config",
+            message: e.to_string(),
+            data: serde_json::json!({ "path": path }),
+        })?;
+    }
+    Ok(Some(path))
+}
+
+/// [`transfer_path`] for a required param.
+pub(crate) fn needed_path(s: &Session, params: &Json, key: &str) -> Result<std::path::PathBuf, EngineError> {
+    transfer_path(s, params, key)?.ok_or_else(|| bad(format!("`{key}` is required (an absolute path)")))
+}
+
 /// Why a query tab command cannot run when the active tab is not a query tab.
 pub const NO_QUERY_TAB: &str = "no query tab is active";
 
@@ -260,6 +323,34 @@ pub mod p {
 
     pub fn opt_tab_id(p: &Json, key: &str) -> Result<Option<TabId>, EngineError> {
         get(p, key).map(|v| whole(v, key).map(TabId)).transpose()
+    }
+
+    /// One of `choices`, or none.
+    pub fn opt_one_of<'a>(p: &'a Json, key: &str, choices: &[&str]) -> Result<Option<&'a str>, EngineError> {
+        match opt_str(p, key)? {
+            Some(v) if !choices.contains(&v) => Err(bad_key(key, &format!("must be one of {}", choices.join(", ")))),
+            v => Ok(v),
+        }
+    }
+
+    /// An absolute path, or none. `~` is not expanded: a path starting with it is refused, as is a
+    /// relative one and one with a NUL.
+    pub fn opt_path(p: &Json, key: &str) -> Result<Option<std::path::PathBuf>, EngineError> {
+        let Some(text) = opt_str(p, key)? else { return Ok(None) };
+        let path = std::path::PathBuf::from(text);
+        if text.starts_with('~') || text.contains('\0') || !path.is_absolute() {
+            return Err(bad_key(key, "must be an absolute path (`~` is not expanded)"));
+        }
+        Ok(Some(path))
+    }
+
+    /// An array, or none.
+    pub fn opt_array<'a>(p: &'a Json, key: &str) -> Result<Option<&'a [Json]>, EngineError> {
+        match get(p, key) {
+            None => Ok(None),
+            Some(Json::Array(items)) => Ok(Some(items)),
+            Some(_) => Err(bad_key(key, "must be an array")),
+        }
     }
 
     /// An open connection's id. Whether it is open is the caller's check

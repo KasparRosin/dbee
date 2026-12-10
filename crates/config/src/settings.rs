@@ -98,6 +98,141 @@ pub fn save_update_check(dir: Option<&Path>, on: bool) -> Result<(), SaveError> 
     save_field(dir, CHECK_FOR_UPDATES, on.into())
 }
 
+/// A folder a transfer dialog opens in: the one its last run used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Folder {
+    /// Where the last export (of a table, tables, a result or a database) wrote.
+    Export,
+    /// Where the last import (into a table or a database) read from.
+    Import,
+}
+
+impl Folder {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Export => "exportFolder",
+            Self::Import => "importFolder",
+        }
+    }
+}
+
+/// The folder kept for `which`: an absolute path, else `None`.
+pub fn load_folder(dir: Option<&Path>, which: Folder) -> Option<PathBuf> {
+    let map = dir.and_then(read_object)?;
+    Some(PathBuf::from(map.get(which.key())?.as_str()?)).filter(|p| p.is_absolute())
+}
+
+/// Keeps `folder` for `which`, as [`save_theme`] saves the theme. A folder that is not absolute,
+/// or whose name is not UTF-8, is not kept (`Ok`, nothing written).
+pub fn save_folder(dir: Option<&Path>, which: Folder, folder: &Path) -> Result<(), SaveError> {
+    match folder.to_str() {
+        Some(text) if folder.is_absolute() => save_field(dir, which.key(), text.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The export dialog's last choices, kept as `"exportOptions": {format, header,
+/// delimiter}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// `csv`, `json`, `jsonl` or `sql`.
+    pub format: String,
+    pub header: bool,
+    /// `,`, `;` or a tab.
+    pub delimiter: String,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions { format: "csv".into(), header: true, delimiter: ",".into() }
+    }
+}
+
+impl ExportOptions {
+    pub const FORMATS: &'static [&'static str] = &["csv", "json", "jsonl", "sql"];
+    pub const DELIMITERS: &'static [&'static str] = &[",", ";", "\t"];
+}
+
+const EXPORT_OPTIONS: &str = "exportOptions";
+
+/// The export options kept in `dir`; each one missing or not among the choices is its default.
+pub fn load_export_options(dir: Option<&Path>) -> ExportOptions {
+    let mut o = ExportOptions::default();
+    let Some(map) = dir.and_then(read_object) else { return o };
+    let Some(kept) = map.get(EXPORT_OPTIONS).and_then(serde_json::Value::as_object) else { return o };
+    let choice = |key: &str, among: &[&str]| kept.get(key).and_then(serde_json::Value::as_str).filter(|v| among.contains(v)).map(str::to_owned);
+    if let Some(format) = choice("format", ExportOptions::FORMATS) {
+        o.format = format;
+    }
+    if let Some(delimiter) = choice("delimiter", ExportOptions::DELIMITERS) {
+        o.delimiter = delimiter;
+    }
+    if let Some(header) = kept.get("header").and_then(serde_json::Value::as_bool) {
+        o.header = header;
+    }
+    o
+}
+
+/// Keeps the export options, as [`save_theme`] saves the theme.
+pub fn save_export_options(dir: Option<&Path>, o: &ExportOptions) -> Result<(), SaveError> {
+    save_field(dir, EXPORT_OPTIONS, serde_json::json!({ "format": o.format, "header": o.header, "delimiter": o.delimiter }))
+}
+
+/// A family of database tools: a tool of one family works with its servers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolFamily {
+    Postgres,
+    Mysql,
+    Mariadb,
+}
+
+impl ToolFamily {
+    pub const ALL: [ToolFamily; 3] = [Self::Postgres, Self::Mysql, Self::Mariadb];
+
+    /// `postgres`, `mysql` or `mariadb`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+            Self::Mariadb => "mariadb",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == text)
+    }
+}
+
+const TOOL_PICKS: &str = "toolPicks";
+
+/// The tool the user picked for `family` (CHOOSE TOOL…, `database.setTool`): an absolute path,
+/// else `None`.
+pub fn load_tool_pick(dir: Option<&Path>, family: ToolFamily) -> Option<PathBuf> {
+    let map = dir.and_then(read_object)?;
+    let path = map.get(TOOL_PICKS)?.as_object()?.get(family.as_str())?.as_str()?;
+    Some(PathBuf::from(path)).filter(|p| p.is_absolute())
+}
+
+/// Keeps `tool` as the pick for `family`, or with `None` forgets it; the other families' picks
+/// stay. A path that is not absolute, or whose name is not UTF-8, is not kept (`Ok`, nothing
+/// written).
+pub fn save_tool_pick(dir: Option<&Path>, family: ToolFamily, tool: Option<&Path>) -> Result<(), SaveError> {
+    let value = match tool {
+        None => serde_json::Value::Null,
+        Some(path) => match path.to_str() {
+            Some(text) if path.is_absolute() => text.into(),
+            _ => return Ok(()),
+        },
+    };
+    let mut picks = dir.and_then(read_object).and_then(|map| map.get(TOOL_PICKS)?.as_object().cloned()).unwrap_or_default();
+    if value.is_null() {
+        picks.remove(family.as_str());
+    } else {
+        picks.insert(family.as_str().into(), value);
+    }
+    save_field(dir, TOOL_PICKS, picks.into())
+}
+
 /// Sets one field of the file, keeping the others.
 fn save_field(dir: Option<&Path>, key: &str, value: serde_json::Value) -> Result<(), SaveError> {
     let Some(dir) = dir else { return Ok(()) };
@@ -257,6 +392,58 @@ mod tests {
         assert_eq!(load_theme(Some(&th.home)), ThemeChoice::Light);
         write(&th.home, r#"{"version":2}"#);
         assert!(matches!(save_update_check(Some(&th.home), false), Err(SaveError::Newer(_))));
+    }
+
+    #[test]
+    fn transfer_folders_come_back_and_keep_the_other_fields() {
+        let th = dbee_testkit::temp_home(None, None);
+        let (export, import) = (th.home.join("out"), th.home.join("in"));
+        assert_eq!(load_folder(Some(&th.home), Folder::Export), None);
+        save_theme(Some(&th.home), ThemeChoice::Dark).unwrap();
+        save_folder(Some(&th.home), Folder::Export, &export).unwrap();
+        save_folder(Some(&th.home), Folder::Import, &import).unwrap();
+        assert_eq!(load_folder(Some(&th.home), Folder::Export), Some(export.clone()));
+        assert_eq!(load_folder(Some(&th.home), Folder::Import), Some(import));
+        assert_eq!(load_theme(Some(&th.home)), ThemeChoice::Dark);
+        // A relative folder is not kept, and one in the file is not taken.
+        save_folder(Some(&th.home), Folder::Export, Path::new("relative")).unwrap();
+        assert_eq!(load_folder(Some(&th.home), Folder::Export), Some(export));
+        write(&th.home, r#"{"version":1,"exportFolder":"relative","importFolder":7}"#);
+        assert_eq!(load_folder(Some(&th.home), Folder::Export), None);
+        assert_eq!(load_folder(Some(&th.home), Folder::Import), None);
+        assert_eq!(load_folder(None, Folder::Export), None);
+    }
+
+    #[test]
+    fn export_options_come_back_and_odd_values_are_defaults() {
+        let th = dbee_testkit::temp_home(None, None);
+        assert_eq!(load_export_options(Some(&th.home)), ExportOptions::default());
+        let o = ExportOptions { format: "jsonl".into(), header: false, delimiter: "\t".into() };
+        save_export_options(Some(&th.home), &o).unwrap();
+        assert_eq!(load_export_options(Some(&th.home)), o);
+        write(&th.home, r#"{"version":1,"exportOptions":{"format":"xlsx","header":"no","delimiter":";"}}"#);
+        assert_eq!(load_export_options(Some(&th.home)), ExportOptions { delimiter: ";".into(), ..ExportOptions::default() });
+        write(&th.home, r#"{"version":1,"exportOptions":[]}"#);
+        assert_eq!(load_export_options(Some(&th.home)), ExportOptions::default());
+    }
+
+    #[test]
+    fn tool_picks_are_kept_per_family_and_cleared() {
+        let th = dbee_testkit::temp_home(None, None);
+        let pg = th.home.join("pg").join("pg_dump");
+        let my = th.home.join("my").join("mysqldump");
+        save_tool_pick(Some(&th.home), ToolFamily::Postgres, Some(&pg)).unwrap();
+        save_tool_pick(Some(&th.home), ToolFamily::Mysql, Some(&my)).unwrap();
+        assert_eq!(load_tool_pick(Some(&th.home), ToolFamily::Postgres), Some(pg));
+        assert_eq!(load_tool_pick(Some(&th.home), ToolFamily::Mysql), Some(my.clone()));
+        assert_eq!(load_tool_pick(Some(&th.home), ToolFamily::Mariadb), None);
+        save_tool_pick(Some(&th.home), ToolFamily::Postgres, None).unwrap();
+        assert_eq!(load_tool_pick(Some(&th.home), ToolFamily::Postgres), None);
+        assert_eq!(load_tool_pick(Some(&th.home), ToolFamily::Mysql), Some(my));
+        for f in ToolFamily::ALL {
+            assert_eq!(ToolFamily::parse(f.as_str()), Some(f));
+        }
+        assert_eq!(ToolFamily::parse("sqlite"), None);
     }
 
     #[test]

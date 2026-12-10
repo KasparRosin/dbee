@@ -15,6 +15,13 @@
 //!   a run still goes in it (`end`). The close it runs again says how it went in a toast
 //!   ([`ended`]).
 //!
+//! A close with a transfer running on its connection asks as for text or edits, the transfer's
+//! sentence first (`needsConfirm` `transferRunning`, or in `lost` after the transaction's
+//! question); the window stops nothing itself. Its answer makes the engine's close a job that
+//! ends the transaction as answered, then stops the transfer and waits for it (up to 10 s). A
+//! close whose transfer outlives that wait leaves the connection open and says so in the engine's
+//! words (`transferStillStopping`); a quit then goes on, and the window closes.
+//!
 //! Quitting ([`Origin::Quit`]) closes each connection in turn through these questions
 //! ([`quit_close`]), worded for quitting: `Quit anyway?` and QUIT ANYWAY for `needsConfirm`, and
 //! "Quitting stops it" for a run in the transaction. Both say first what still runs and quitting
@@ -35,17 +42,19 @@
 //! hold, and neither `Debug` nor the logs show them.
 
 use dbee_config::{ConnectionConfig, DbKind};
+use dbee_engine::cmd::connection::DISCONNECTING;
 use dbee_engine::cmd::query::{COMMIT_SESSION_LOST, FAILED_COMMIT, NO_TRANSACTION};
-use dbee_engine::{ConnectionId, EndAbout, EngineError, Json, Need, Outcome, Running, State, Tab, TabId, TransactionState, Which};
+use dbee_engine::{ConnectionId, EndAbout, EngineError, JobId, Json, Need, Outcome, Running, State, Tab, TabId, TransactionState, Which};
 use egui::Key;
 use serde_json::json;
 
-use crate::app::{Origin, reason, sentence};
+use crate::app::{Notice, Origin, reason, sentence};
 use crate::automation::Tags;
 use crate::components::checkbox::Checkbox;
 use crate::components::dialog::{self, Button};
 use crate::components::input::{Field, Input};
 use crate::components::toast::Kind;
+use crate::components::tooltip::Hint;
 use crate::theme::{self, Text, Words};
 use crate::{DbeeApp, connections::tilde};
 use crate::{connections, workspace};
@@ -200,6 +209,7 @@ impl EndAsk {
         };
         let why = self.stops.said_after(why);
         let text = match &self.lost {
+            Some(lost) if self.quit => then(why).plain(quitting(lost)),
             Some(lost) => then(why).plain(lost.as_str()),
             None => why,
         };
@@ -252,9 +262,31 @@ pub(crate) fn ended(app: &mut DbeeApp, ending: &Ending, result: Result<Json, Eng
             Some(FAILED_COMMIT) => app.notice_again(Kind::Error, failed(FAILED_COMMIT)),
             _ => app.notice_again(Kind::Success, Words::from(done).name(ending.connection.as_str())),
         },
+        // The engine ended the transaction before it stopped the transfer: how (`ended`, and
+        // `note` as a close that went through says it) first, then that the connection stayed.
+        Err(e) if e.code() == STILL_STOPPING => {
+            let data = e.data();
+            let stayed = crate::app::notice_text(&e);
+            let how = match (data["ended"].as_str(), data["note"].as_str()) {
+                (_, Some(NO_TRANSACTION)) => None,
+                (_, Some(FAILED_COMMIT)) => Some(Words::from(failed(FAILED_COMMIT).trim_end_matches('.').to_owned())),
+                (Some("rollback"), _) => Some(Words::from("Rolled back on ").name(ending.connection.as_str())),
+                (Some("commit"), _) => Some(Words::from("Committed on ").name(ending.connection.as_str())),
+                _ => Some(Words::from(done).name(ending.connection.as_str())),
+            };
+            let text = match how {
+                Some(how) => how.plain(". ").plain(stayed),
+                None => Words::from(stayed),
+            };
+            app.notice_again(Kind::Error, text);
+        }
         Err(e) => app.notice_again(Kind::Error, failed(&reason(&e))),
     }
 }
+
+/// The engine's close or OPEN whose transfer was still stopping after its wait: the connection
+/// stayed open.
+pub(crate) const STILL_STOPPING: &str = "transferStillStopping";
 
 /// The dialog on screen.
 pub(crate) enum Dialog {
@@ -271,6 +303,15 @@ pub(crate) enum Dialog {
     EndTransaction { ask: EndAsk, rerun: Rerun },
     /// Deleting a saved connection (and its secrets).
     DeleteConnection { id: String, name: String },
+    /// The export of one table or a query result (`table.export`'s `export`, `query.export`'s
+    /// `queryExport`: [`crate::export_dialog`]).
+    Export(Box<crate::export_dialog::ExportForm>),
+    /// Export Database… (`database.export`'s `exportDatabase`: [`crate::database_dialogs`]).
+    ExportDatabase(Box<crate::database_dialogs::DatabaseForm>),
+    /// Import Database… (`database.import`'s `importDatabase`: [`crate::database_import`]).
+    ImportDatabase(Box<crate::database_import::ImportForm>),
+    /// A tool's command and output, from a failure's DETAILS ([`crate::output_dialog`]).
+    Output(Box<crate::output_dialog::Output>),
     /// A dialog a command asked for (`UiRequest::Dialog`) that this window does not draw.
     Requested { name: &'static str },
 }
@@ -294,6 +335,10 @@ impl Dialog {
             Dialog::Confirm { .. } => "confirm",
             Dialog::EndTransaction { .. } => "transactionEnd",
             Dialog::DeleteConnection { .. } => "deleteConnection",
+            Dialog::Export(form) => form.name(),
+            Dialog::ExportDatabase(_) => "exportDatabase",
+            Dialog::ImportDatabase(_) => "importDatabase",
+            Dialog::Output(_) => "output",
             Dialog::Requested { name } => name,
         }
     }
@@ -370,7 +415,13 @@ fn quit_text(app: &DbeeApp, rerun: &Rerun, message: &str) -> Words {
     let question = closed_connection(app, rerun.command, &rerun.params).map(|name| format!("Disconnect from {name}? "));
     let lost = question.and_then(|q| message.strip_prefix(q.as_str())).unwrap_or(message);
     let stops = closed_id(rerun).map(|id| Stops::on(app.session.state(), id)).unwrap_or_default();
-    then(stops.said_after(Words::default())).plain(lost)
+    then(stops.said_after(Words::default())).plain(quitting(lost))
+}
+
+/// `lost`, the sentence of what a disconnect loses, worded for quitting: a running transfer's
+/// `Disconnecting stops it` becomes `Quitting stops it`.
+fn quitting(lost: &str) -> String {
+    lost.replacen(&format!("{DISCONNECTING} stops it"), "Quitting stops it", 1)
 }
 
 /// The connection `connection.close` names in `rerun`'s params.
@@ -382,9 +433,12 @@ fn closed_id(rerun: &Rerun) -> Option<ConnectionId> {
 }
 
 /// Quitting would lose something or leave it unfinished, so it asks first: a connection has a
-/// transaction (open, failed or unknown), a query or an Apply running, query text or staged edits.
+/// transaction (open, failed or unknown), a query, an Apply or a transfer running, query text or
+/// staged edits.
 pub(crate) fn quit_asks(state: &State) -> bool {
-    state.connections.iter().any(|c| c.transaction().is_some() || loses(state, c.id) || !Stops::on(state, c.id).is_empty())
+    state.connections.iter().any(|c| {
+        c.transaction().is_some() || loses(state, c.id) || !Stops::on(state, c.id).is_empty() || state.transfers.iter().any(|t| t.connection == c.id)
+    })
 }
 
 /// Closing connection `id` loses query text or staged edits: what its `needsConfirm` asks about.
@@ -394,13 +448,15 @@ fn loses(state: &State, id: ConnectionId) -> bool {
 
 /// Quitting's turn for connection `id`: `connection.close` with its questions, worded for quitting.
 /// A connection that loses only a run still going would close without asking, so `Quit anyway?`
-/// asks first here.
+/// asks first here. With a transfer running the close itself asks, naming the transfer after the
+/// runs.
 pub(crate) fn quit_close(app: &mut DbeeApp, id: ConnectionId) {
     let state = app.session.state();
     let Some(c) = state.connection(Which::Id(id)) else { return };
     let stops = Stops::on(state, id);
     let rerun = Rerun { command: connections::CLOSE, params: json!({ "connection": id.0 }), origin: Origin::Quit };
-    if c.transaction().is_none() && !loses(state, id) && !stops.is_empty() {
+    let transfer = state.transfers.iter().any(|t| t.connection == id);
+    if c.transaction().is_none() && !loses(state, id) && !transfer && !stops.is_empty() {
         app.view.dialog = Some(Dialog::Confirm { text: stops.said_after(Words::default()), what: String::new(), rerun });
         return;
     }
@@ -500,6 +556,27 @@ enum Act {
 
 /// Draws the dialog, if any, and acts on its buttons.
 pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
+    if matches!(app.view.dialog, Some(Dialog::Export(_))) {
+        export(app, ctx);
+        return;
+    }
+    if matches!(app.view.dialog, Some(Dialog::ExportDatabase(_))) {
+        export_database(app, ctx);
+        return;
+    }
+    if matches!(app.view.dialog, Some(Dialog::ImportDatabase(_))) {
+        import_database(app, ctx);
+        return;
+    }
+    if let Some(Dialog::Output(out)) = &app.view.dialog {
+        use crate::output_dialog::Act as Asked;
+        match crate::output_dialog::draw(ctx, out, &mut app.tags) {
+            Asked::None => {}
+            Asked::Close => app.view.dialog = None,
+            Asked::Copy(text) => app.copy_text(text),
+        }
+        return;
+    }
     let act = {
         let DbeeApp { view, tags, .. } = app;
         let Some(dialog) = view.dialog.as_mut() else { return };
@@ -538,6 +615,246 @@ pub(crate) fn show(app: &mut DbeeApp, ctx: &egui::Context) {
             connections::delete(app, &id);
         }
     }
+}
+
+/// The export dialog ([`crate::export_dialog`]): EXPORT starts its export; an error it answers
+/// at once about the file keeps the dialog, with the reason under FILE.
+fn export(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::export_dialog::Act as Asked;
+    let asked = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::Export(form)) = view.dialog.as_mut() else { return };
+        crate::export_dialog::draw(ctx, form, &mut view.pick, tags)
+    };
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => app.view.dialog = None,
+        Asked::Export(command, params) => match app.start_or_refused(command, params) {
+            Ok(_) => app.view.dialog = None,
+            Err(e) => refused(app, &e),
+        },
+    }
+}
+
+/// Export Database… ([`crate::database_dialogs`]): the tool as the session knows it (its search
+/// started when the dialog opens, and again on LOOK AGAIN), then EXPORT starts the export; an
+/// error it answers at once about the file or the tool keeps the dialog. The form is kept while
+/// its export runs: a `toolMissing` or `toolRefused` the job ends with keeps it for the failure
+/// notice's REOPEN ([`reopen_after`]).
+fn export_database(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::database_dialogs::{Act as Asked, Tool, tool_of};
+    let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_ref() else { return };
+    let connection = form.connection().clone();
+    let (looking, searched, setting) = (form.looking, form.searched, form.setting.is_some());
+    let running = looking.is_some_and(|job| app.session.job_running(job));
+    let state = app.session.state();
+    let mut tool = tool_of(form, state, running || setting, app.view.tool_search_failed.as_deref());
+    if !searched && !setting && tool != Tool::None {
+        tool = Tool::Asking;
+        let ran = app.run("database.findTools", json!({ "connection": connection }));
+        if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+            form.searched = true;
+            if let Ok(Outcome::Started(job)) = &ran {
+                form.looking = Some(*job);
+            }
+        }
+        match ran {
+            Ok(Outcome::Started(_)) => {}
+            Ok(Outcome::Done(_)) => {}
+            Err(e) => {
+                app.view.tool_search_failed = Some(reason(&e));
+                tool = Tool::Failed(reason(&e));
+            }
+        }
+    } else if tool == Tool::Asking && looking.is_some() && !running {
+        // The search ended without a `ToolState` (it failed).
+        let why = "the search for the tool did not finish".to_owned();
+        app.view.tool_search_failed = Some(why.clone());
+        tool = Tool::Failed(why);
+    }
+    let (asked, to_ask) = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::ExportDatabase(form)) = view.dialog.as_mut() else { return };
+        let asked = crate::database_dialogs::draw(ctx, form, &tool, &mut view.pick, tags);
+        (asked, form.to_ask.take())
+    };
+    // DATABASE picked: the engine answers that database's dialog data (its tables, the file's
+    // name), which the open form takes.
+    if let Some(database) = to_ask
+        && let Err(e) = app.run("database.export", json!({ "dialog": true, "connection": connection, "database": database }))
+    {
+        app.notice(Kind::Error, crate::app::notice_text(&e));
+    }
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => {
+            app.view.dialog = None;
+            app.view.tool_search_failed = None;
+        }
+        Asked::LookAgain => {
+            app.view.tool_search_failed = None;
+            if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+                form.look_again();
+            }
+        }
+        Asked::ChooseTool => {}
+        Asked::SetTool(path) => {
+            let family = match app.view.dialog.as_ref() {
+                Some(Dialog::ExportDatabase(form)) => form.family(),
+                _ => return,
+            };
+            let set = app.start_or_refused("database.setTool", json!({ "family": family, "path": path }));
+            app.view.tool_search_failed = None;
+            if let Some(Dialog::ExportDatabase(form)) = app.view.dialog.as_mut() {
+                // Taken or refused, the search runs again once the job ends ([`tool_set`]): a
+                // refusal is said over what it finds.
+                form.look_again();
+                match set {
+                    Ok(job) => form.setting = job,
+                    Err(e) => form.tool_pick.refused = Some(reason(&e)),
+                }
+            }
+        }
+        Asked::Export(params) => match app.start_or_refused("database.export", params) {
+            Ok(job) => {
+                app.view.told_database = None;
+                if let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.take()) {
+                    app.view.sent_database = Some((job, form));
+                }
+                app.view.dialog = None;
+            }
+            Err(e) => refused(app, &e),
+        },
+    }
+}
+
+/// A transfer's dialog was refused at once with `e`: the open dialog's form shows it and the
+/// dialog stays when the reason is its own (its `refused`). For any other (another export runs,
+/// the connection went) the dialog closes and the notice saying why stays until closed, as a
+/// failure does, since the words the user was reading went with the dialog.
+fn refused(app: &mut DbeeApp, e: &EngineError) {
+    let kept = match app.view.dialog.as_mut() {
+        Some(Dialog::Export(form)) => form.refused(e),
+        Some(Dialog::ExportDatabase(form)) => form.refused(e),
+        Some(Dialog::ImportDatabase(form)) => form.refused(e),
+        _ => false,
+    };
+    if !kept {
+        app.view.dialog = None;
+        app.post(Notice::new(Kind::Error, crate::app::notice_text(e)).stays());
+    }
+}
+
+/// Import Database… ([`crate::database_import`]): FILE is read by `database.inspectFile` each
+/// time it names another whole path ([`inspected`] takes the answer), then IMPORT starts the
+/// import; an error it answers at once about a path keeps the dialog.
+fn import_database(app: &mut DbeeApp, ctx: &egui::Context) {
+    use crate::database_dialogs::Act as Asked;
+    let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() else { return };
+    if let Some(path) = form.next_read() {
+        let params = json!({ "connection": form.connection(), "path": path });
+        if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+            form.reading(None);
+        }
+        match app.start_or_refused("database.inspectFile", params) {
+            Ok(job) => {
+                if let (Some(job), Some(Dialog::ImportDatabase(form))) = (job, app.view.dialog.as_mut()) {
+                    form.reading = Some(job);
+                }
+            }
+            Err(e) => {
+                if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                    form.inspected(&path.display().to_string(), None, &Err(e));
+                }
+            }
+        }
+    }
+    let asked = {
+        let DbeeApp { view, tags, .. } = app;
+        let Some(Dialog::ImportDatabase(form)) = view.dialog.as_mut() else { return };
+        crate::database_import::draw(ctx, form, &mut view.pick, tags)
+    };
+    match asked {
+        Asked::None => {}
+        Asked::Cancel => app.view.dialog = None,
+        Asked::LookAgain => {
+            // The file's tool is read with its facts: read the file again.
+            if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                form.tool_pick.refused = None;
+                form.read_again();
+            }
+        }
+        Asked::ChooseTool => {}
+        Asked::SetTool(path) => {
+            let family = match app.view.dialog.as_ref() {
+                Some(Dialog::ImportDatabase(form)) => form.family(),
+                _ => None,
+            };
+            let set = app.start_or_refused("database.setTool", json!({ "family": family, "path": path }));
+            if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+                // Taken or refused, the file is read again once the job ends
+                // ([`import_tool_set`]): a refusal is said over the tool it finds.
+                form.tool_pick.refused = None;
+                match set {
+                    Ok(Some(job)) => form.setting = Some(job),
+                    Ok(None) => form.read_again(),
+                    Err(e) => {
+                        form.read_again();
+                        form.tool_pick.refused = Some(reason(&e));
+                    }
+                }
+            }
+        }
+        Asked::Export(params) => match app.start_or_refused("database.import", params) {
+            Ok(_) => app.view.dialog = None,
+            Err(e) => refused(app, &e),
+        },
+    }
+}
+
+/// `database.setTool`'s job `job`, started by Import Database…'s CHANGE or SEARCH AGAIN, ended
+/// with `result`: the dialog reads its file again, and with it the tool, and says why a pick was
+/// refused. `true` when the open dialog started it.
+pub(crate) fn import_tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let (Some(job), Some(Dialog::ImportDatabase(form))) = (job, app.view.dialog.as_mut()) else { return false };
+    form.tool_set(job, result.as_ref().err().map(reason))
+}
+
+/// `database.inspectFile`, run with `params`, answered `result`: the import dialog takes it when
+/// it still names that file. Without the dialog (cancelled, or another one open) it is dropped:
+/// nobody asked for it any more.
+pub(crate) fn inspected(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) {
+    if let Some(Dialog::ImportDatabase(form)) = app.view.dialog.as_mut() {
+        form.inspected(params["path"].as_str().unwrap_or_default(), job, result);
+    }
+}
+
+/// `database.setTool`'s job `job`, started by Export Database…'s CHANGE or SEARCH AGAIN, ended
+/// with `result`: the dialog searches for the tool again and says why a pick was refused. `true`
+/// when the open dialog started it.
+pub(crate) fn tool_set(app: &mut DbeeApp, job: Option<JobId>, result: &Result<Json, EngineError>) -> bool {
+    let (Some(job), Some(Dialog::ExportDatabase(form))) = (job, app.view.dialog.as_mut()) else { return false };
+    form.tool_set(job, result.as_ref().err().map(reason))
+}
+
+/// Export database's job `job` ended with `result`: a `toolMissing` or `toolRefused` it ended
+/// with (the export looks for its tool inside the job, so these can come late) keeps its form,
+/// with the tool block or the refusal in the tool line's place, for the failure notice's REOPEN:
+/// nothing opens unasked. The connection REOPEN acts on and its params, which name the database
+/// the export's `params` named (MySQL, MariaDB); the form kept for the job is dropped otherwise.
+pub(crate) fn reopen_after(app: &mut DbeeApp, params: &Json, job: Option<JobId>, result: &Result<Json, EngineError>) -> Option<(ConnectionId, Json)> {
+    let (sent, _) = app.view.sent_database.as_ref()?;
+    if job != Some(*sent) {
+        return None;
+    }
+    let (_, mut form) = app.view.sent_database.take()?;
+    let Err(EngineError::Db { code, data, .. }) = result else { return None };
+    let connection = ConnectionId(form.connection().as_u64()?);
+    if !form.told(code, data) {
+        return None;
+    }
+    app.view.told_database = Some(form);
+    Some((connection, json!({ "dialog": true, "connection": connection.0, "database": params["database"] })))
 }
 
 /// The URL schemes of `kinds`: `postgres://, postgresql:// or mysql://`.
@@ -709,6 +1026,8 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
                 None => Act::None,
             }
         }
+        // Drawn by `export` and `export_database` above.
+        Dialog::Export(_) | Dialog::ExportDatabase(_) | Dialog::ImportDatabase(_) | Dialog::Output(_) => Act::None,
         Dialog::Requested { name } => {
             let text = Words::from("A command asked for the “").name(*name).plain("” dialog, which this version of dbee does not have.");
             // Its one button, Close, is its cancel too: Escape presses it.
@@ -719,12 +1038,21 @@ fn draw(ctx: &egui::Context, dialog: &mut Dialog, tags: &mut Tags) -> Act {
 }
 
 /// Tags what `shown` drew, its text (`text`, as plain words) and its buttons; the button pressed.
-fn tagged(tags: &mut Tags, shown: &dialog::Shown, text: impl std::fmt::Display) -> Option<usize> {
+pub(crate) fn tagged(tags: &mut Tags, shown: &dialog::Shown, text: impl std::fmt::Display) -> Option<usize> {
+    tagged_off(tags, shown, text, None)
+}
+
+/// [`tagged`], the OK button's hover saying `off` when it is off for that reason.
+pub(crate) fn tagged_off(tags: &mut Tags, shown: &dialog::Shown, text: impl std::fmt::Display, off: Option<&str>) -> Option<usize> {
     if let Some(r) = &shown.text {
         tags.tag_value_as("dialog-text", r, text.to_string(), true);
     }
     for (button, r) in &shown.buttons {
-        tags.tag_value_as(button.tag, r, button.label, button.enabled);
+        let r = match off {
+            Some(why) if button.tag == "dialog-ok" => r.clone().hint_disabled(why),
+            _ => r.clone(),
+        };
+        tags.tag_value_as(button.tag, &r, button.label, button.enabled);
     }
     shown.pressed
 }
@@ -758,6 +1086,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A close whose transfer was still stopping says how the engine ended the transaction, from
+    /// its `ended` and `note`, before the engine's words that the connection stayed.
+    #[test]
+    fn a_close_still_stopping_says_how_the_transaction_ended() {
+        let home = temp_home(None, None);
+        let options = SessionOptions {
+            config_dir: Some(home.home.join("config")),
+            secrets: Some(Arc::new(MemoryStore::default())),
+            ..SessionOptions::default()
+        };
+        let mut app = DbeeApp::new(Session::new(options).unwrap(), None);
+        let stayed = "The transfer is still stopping, so the connection stays open.";
+        let mut said = |data: Json| {
+            app.view.notices.clear();
+            let e = EngineError::Db { code: STILL_STOPPING, message: stayed.into(), data };
+            ended(&mut app, &Ending { commit: true, connection: "Shop".into() }, Err(e));
+            app.view.notices.back().map(|n| n.text.to_string()).unwrap_or_default()
+        };
+        assert_eq!(said(json!({ "ended": "rollback" })), format!("Rolled back on Shop. {stayed}"), "what the engine did, not what was asked");
+        assert_eq!(said(json!({ "ended": "commit" })), format!("Committed on Shop. {stayed}"));
+        assert_eq!(said(json!({ "ended": "commit", "note": NO_TRANSACTION })), stayed, "no transaction: nothing ended");
+        assert!(said(json!({ "ended": "commit", "note": FAILED_COMMIT })).starts_with("The commit failed: the transaction had failed"));
+    }
 
     fn line_of(app: &DbeeApp) -> Words {
         match &app.view.dialog {

@@ -16,6 +16,7 @@ use egui::{Color32, CornerRadius, Rect, Ui, Vec2, WidgetInfo, WidgetType, pos2, 
 use super::grid_cell::{Key, one_line};
 use super::icon::Icon;
 use super::logo::Logo;
+use super::spinner::Spinner;
 use super::status::{Address, cut_middle};
 use super::{focus, painter};
 use crate::theme::size::{
@@ -77,6 +78,9 @@ pub struct TreeRow<'a> {
     pub chevron_focused: bool,
     /// Under the pointer.
     pub hovered: bool,
+    /// Something it started runs (an export of the table or schema): the spinner in its icon's
+    /// place.
+    pub running: bool,
 }
 
 /// When a row's name and the type at its right end don't both fit, the type keeps at most this
@@ -98,7 +102,9 @@ impl TreeRow<'_> {
             icon.paint(&p, chevron.center(), t.text_muted);
         }
         let slot = chevron.right() + TREE_GAP;
-        if let Some((icon, colour)) = self.kind.icon(t) {
+        if self.running {
+            Spinner::new().paint(ui, pos2(slot + TREE_ICON / 2.0, y));
+        } else if let Some((icon, colour)) = self.kind.icon(t) {
             icon.paint(&p, pos2(slot + TREE_ICON / 2.0, y), colour);
         }
         let left = slot + TREE_ICON + TREE_GAP;
@@ -279,7 +285,7 @@ mod tests {
     }
 
     fn tree_row<'a>(level: usize, kind: TreeKind, name: &'a str, right: Option<&'a str>, open: Option<bool>) -> TreeRow<'a> {
-        TreeRow { level, kind, name, right, open, selected: false, focused: false, chevron_focused: false, hovered: false }
+        TreeRow { level, kind, name, right, open, selected: false, focused: false, chevron_focused: false, hovered: false, running: false }
     }
 
     /// `row` drawn 259 by 26 is `tree/row`: on `ground`, the focus box when `focus`, the
@@ -709,6 +715,39 @@ mod tests {
     }
 
     #[test]
+    fn tab_walks_every_row_and_brings_the_one_it_reaches_into_view() {
+        // A schema of 40 tables in a tree 300 tall, most of them below the view. Tab from the
+        // first table row lands on each row in turn (a row, then its chevron), each drawn whole in
+        // view when it lands; Shift+Tab walks back up to the first the same way.
+        let tables = (0..40).map(|i| table("s", &format!("t_{i:02}"), RelKind::Table, vec![column("id", "int8")])).collect();
+        let catalog = Catalog { schemas: vec![schema("s", false, tables)], default_schema: Some("s".into()) };
+        let mut h = tree_harness(vec2(280.0, 300.0), catalog);
+        h.run();
+        let rows: Vec<String> = (0..40).map(|i| format!("tree-table-s.t_{i:02}")).collect();
+        let widget = |row: &str| egui::Id::new(("dbee-tree", row));
+        let tab = |h: &mut egui_kittest::Harness<'static, Shown>, modifiers: Modifiers| {
+            h.input_mut().events.push(Event::Key { key: Keys::Tab, physical_key: None, pressed: true, repeat: false, modifiers });
+            h.run();
+            h.run();
+        };
+        let whole = |h: &egui_kittest::Harness<'static, Shown>, row: &str| h.state().tags.rect(row).is_some_and(|r| r.height() > 25.5);
+        h.ctx.memory_mut(|m| m.request_focus(widget(&rows[0])));
+        h.run();
+        for row in &rows[1..] {
+            tab(&mut h, Modifiers::NONE);
+            tab(&mut h, Modifiers::NONE);
+            assert_eq!(h.ctx.memory(|m| m.focused()), Some(widget(row)), "Tab reaches `{row}`");
+            assert!(whole(&h, row), "`{row}` drawn whole in view: {:?}", h.state().tags.rect(row));
+        }
+        for row in rows[..39].iter().rev() {
+            tab(&mut h, Modifiers::SHIFT);
+            tab(&mut h, Modifiers::SHIFT);
+            assert_eq!(h.ctx.memory(|m| m.focused()), Some(widget(row)), "Shift+Tab reaches `{row}`");
+            assert!(whole(&h, row), "`{row}` drawn whole in view: {:?}", h.state().tags.rect(row));
+        }
+    }
+
+    #[test]
     fn the_tables_count_says_table_for_one() {
         // The count's word follows the total: `1 TABLE`, also filtered (`1 OF 1
         // TABLE`); `2 TABLES`, `1 OF 2 TABLES`.
@@ -918,7 +957,7 @@ mod tests {
         }
     }
 
-    const MENU_IDS: [&str; 3] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name"];
+    const MENU_IDS: [&str; 5] = ["tree-menu-open", "tree-menu-new-query", "tree-menu-copy-name", "tree-menu-export", "tree-menu-import"];
 
     fn menu_shown(h: &egui_kittest::Harness<'static, Shown>) -> Vec<String> {
         h.state().tags.ids().into_iter().filter(|id| id.starts_with("tree-menu-")).map(str::to_owned).collect()
@@ -931,12 +970,12 @@ mod tests {
     }
 
     #[test]
-    fn a_table_row_has_the_menu_and_a_schema_row_has_none() {
+    fn a_table_row_has_the_menu_and_a_schema_row_its_own() {
         let mut h = tree_harness(vec2(300.0, 500.0), menu_catalog());
         h.run();
         let at = rect_of(&h, "tree-table-shop.orders").center();
         right_click(&mut h, at);
-        assert_eq!(menu_shown(&h), MENU_IDS, "the three items, in order");
+        assert_eq!(menu_shown(&h), MENU_IDS, "the five items, in order");
         let values: Vec<_> = MENU_IDS.iter().map(|id| h.state().tags.value(id).cloned()).collect();
         assert_eq!(
             values,
@@ -944,6 +983,8 @@ mod tests {
                 Some(json!({ "label": "Open", "shortcut": "Enter" })),
                 Some(json!({ "label": "New query", "shortcut": "Ctrl+T" })),
                 Some(json!({ "label": "Copy name", "shortcut": "Ctrl+C" })),
+                Some(json!({ "label": "Export…", "shortcut": null })),
+                Some(json!({ "label": "Import…", "shortcut": null })),
             ]
         );
         let rects: Vec<Rect> = MENU_IDS.iter().map(|id| rect_of(&h, id)).collect();
@@ -964,10 +1005,16 @@ mod tests {
         assert_eq!(menu_shown(&h), MENU_IDS, "a view's row has the menu");
         h.key_press(Keys::Escape);
         h.run();
-        // Not on a schema, the system group or a column.
+        // A user schema's row has its own menu, not the table's.
+        let at = rect_of(&h, "tree-schema-shop").center();
+        right_click(&mut h, at);
+        assert_eq!(menu_shown(&h), ["tree-menu-export-tables", "tree-menu-import-new-table"], "a schema's own menu");
+        h.key_press(Keys::Escape);
+        h.run();
+        // Not on the system group or a column.
         let at = rect_of(&h, "tree-expand-shop.orders").center();
         click(&mut h, at, 1);
-        for id in ["tree-schema-shop", "tree-system", "tree-column-shop.orders.id"] {
+        for id in ["tree-system", "tree-column-shop.orders.id"] {
             let at = rect_of(&h, id).center();
             right_click(&mut h, at);
             assert!(menu_shown(&h).is_empty(), "{id}: no menu: {:?}", menu_shown(&h));
@@ -1160,6 +1207,27 @@ mod tests {
             [("conn-menu-connect", "Connect"), ("conn-menu-edit", "Edit"), ("conn-menu-duplicate", "Duplicate"), ("conn-menu-delete", "Delete")]
         {
             assert_eq!(app.tags().value(item), Some(&json!(label)), "{item}: {:?}", app.tags().ids());
+        }
+    }
+
+    #[test]
+    fn a_running_tree_row_shows_the_spinner_in_its_icon_slot() {
+        // The spinner (`text_muted`) where the table's or schema's icon was; the rest as it was.
+        for (theme, t) in both() {
+            for (level, kind) in [(1, TreeKind::Relation(RelKind::Table)), (0, TreeKind::Schema)] {
+                let row = TreeRow { running: true, ..tree_row(level, kind, "orders", None, Some(false)) };
+                let (shapes, r) = drawn(theme, vec2(TREE_W, 26.0), |ui, rect| {
+                    row.paint(ui, rect);
+                });
+                let chevron = Rect::from_min_size(pos2(r.left() + 12.0 + 16.0 * row.level as f32, r.center().y - 6.0), vec2(12.0, 12.0));
+                let slot = Rect::from_min_size(pos2(chevron.right() + 6.0, r.center().y - 7.0), vec2(14.0, 14.0));
+                let (colours, _) = icon_in(&shapes, slot.expand(1.2));
+                assert_eq!(colours, [t.text_muted], "{theme:?} {kind:?}: one colour in the slot");
+                let icon = kind.icon(&t).map(|(icon, colour)| alone(theme, icon, slot.center(), colour));
+                assert_ne!(Some(icon_in(&shapes, slot.expand(1.2))), icon, "{theme:?} {kind:?}: not the icon");
+                let words = words_in(&shapes, r);
+                assert_eq!(words.first().map(|(w, _, _)| w.as_str()), Some("orders"), "{theme:?} {kind:?}: the name stays");
+            }
         }
     }
 }

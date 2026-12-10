@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::json;
 
+use super::connection::{TRANSFER_RUNNING, transfer_sentence};
 use super::query::{self, End};
 use super::{CommandSpec, active_query, always, bad, connection_param, has_tabs, p};
 use crate::{ConnectionId, EndAbout, EngineError, Json, Need, Outcome, QueryTab, Session, Tab, TabId, TransactionState, Which};
@@ -85,7 +86,7 @@ fn new_query(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
         .iter()
         .filter_map(|t| match t {
             Tab::Query(q) => q.title.strip_prefix(QUERY_TITLE).and_then(|n| n.parse().ok()),
-            Tab::Table(_) => None,
+            Tab::Table(_) | Tab::Import(_) => None,
         })
         .collect();
     // At most `used.len()` numbers are taken, so a free one is found within `used.len() + 1`.
@@ -138,7 +139,10 @@ fn set_text(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
 ///   `Needs::EndTransaction` ([`query::end_question`]), which comes before the question below and
 ///   carries its sentence in `lost`;
 /// - a query tab with text, or a table tab with staged edits: `Needs::Confirm`, `what` being
-///   `queryText` or `stagedEdits`.
+///   `queryText` or `stagedEdits`;
+/// - an import tab whose import runs: `Needs::Confirm`, `what` being `transferRunning`, its
+///   sentence saying what stopping the import leaves ([`transfer_sentence`]). The close stops the
+///   import, which rolls back and ends `cancelled`.
 ///
 /// With `end` (`"commit"` or `"rollback"`) it is a job that ends the query session's transaction
 /// first, and closes the tab unless that fails ([`query::end_then_close`]). A query run of the tab
@@ -159,6 +163,12 @@ fn close(s: &mut Session, params: &Json) -> Result<Outcome, EngineError> {
     }
     if !force {
         let question = format!("Close {}?", tab.title());
+        if let Tab::Import(i) = tab
+            && let Some(t) = i.running.and_then(|job| s.state.transfers.iter().find(|t| t.job == job))
+        {
+            let lost = transfer_sentence(t, "Closing the tab");
+            return Err(EngineError::Needs { need: Need::Confirm { what: TRANSFER_RUNNING.into() }, message: format!("{question} {lost}") });
+        }
         let lost = lost(tab);
         if let Tab::Query(q) = tab
             && let Some(c) = q.connection.and_then(|c| s.state.connection(Which::Id(c)))
@@ -188,6 +198,12 @@ fn lost(tab: &Tab) -> Option<(&'static str, String)> {
 /// Closes tab `id` when it is still open (see [`close`]): `{closed, active}`.
 fn close_now(s: &mut Session, id: TabId) -> Json {
     let Some(at) = s.state.tabs.iter().position(|t| t.id() == id) else { return json!({ "closed": id, "active": s.state.active }) };
+    // The import running from the tab is stopped: it rolls back, unless its COMMIT has started.
+    if let Some(Tab::Import(i)) = s.state.tabs.get(at)
+        && let Some(job) = i.running
+    {
+        let _ = crate::transfers::cancel(s, &json!({ "job": job }), false);
+    }
     if let Tab::Query(q) = s.state.tabs.remove(at)
         && let Some(connection) = q.connection
     {

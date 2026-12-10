@@ -139,6 +139,7 @@ fn run_sleep_job(s: &mut Session, params: &Json) -> Result<Outcome, EngineError>
             t.counting = Some(job);
             t.applying = Some(job);
         }
+        Some(Tab::Import(i)) => i.previewing = Some(job),
         None => {}
     }
     Ok(Outcome::Started(job))
@@ -664,6 +665,38 @@ fn a_query_run_left_unapplied_leaves_the_database_not_known() {
     assert_eq!(c.transaction, Some(unknown));
 }
 
+/// An import tab opens (one per target: opening it again brings it forward), is listed
+/// with its kind and title, keeps its place across a reconnect with its preview's job dropped,
+/// and closes as any tab does, by itself or with its connection.
+#[test]
+fn import_tab_opens_closes_and_survives_reconnect() {
+    use crate::cmd::import::ImportInto;
+    let home = dbee_testkit::temp_home(None, None);
+    let config = dbee_config::ConnectionConfig { kind: dbee_config::DbKind::Sqlite, file: Some(home.home.join("t.sqlite")), ..Default::default() };
+    let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..options() }).unwrap();
+    let t = Duration::from_secs(30);
+    s.run_blocking("connection.open", json!({ "config": config, "createFile": true }), t).unwrap();
+    let c = s.state.connection(crate::Which::Active).unwrap().id;
+    let prices = || ImportInto::Table(TableRef { schema: "main".into(), name: "prices".into() });
+    let id = s.state.open_import(c, prices());
+    let new = s.state.open_import(c, ImportInto::NewTable { schema: "main".into() });
+    assert_eq!(s.state.open_import(c, prices()), id, "the one open is brought forward");
+    assert_eq!(s.state().active, Some(id));
+    let summary = |s: &Session, id| s.state().tab(id).map(Tab::summary);
+    assert_eq!(summary(&s, id), Some(json!({ "id": id, "kind": "import", "title": "Import into prices", "connection": c })));
+    assert_eq!(summary(&s, new).map(|t| t["title"].clone()), Some(json!("New table")), "SQLite's main goes unsaid");
+    if let Some(Tab::Import(i)) = s.state.tab_mut(id) {
+        i.previewing = Some(crate::JobId(77));
+    }
+    s.run_blocking("connection.reconnect", json!({}), t).unwrap();
+    let Some(Tab::Import(i)) = s.state().tab(id) else { panic!("the import tab survives the reconnect") };
+    assert_eq!((i.previewing, &i.into, i.connection), (None, &prices(), c), "its preview ran on the old connection");
+    s.execute("tab.close", json!({ "tab": id.0 })).unwrap();
+    assert!(s.state().tab(id).is_none(), "closed");
+    s.run_blocking("connection.close", json!({}), t).unwrap();
+    assert!(s.state().tabs.is_empty(), "closed with its connection");
+}
+
 #[test]
 fn panicking_apply_restores_the_state() {
     let mut s = session();
@@ -822,4 +855,1128 @@ fn dropping_a_session_waits_for_no_job() {
 fn session_is_send() {
     fn send<T: Send>() {}
     send::<Session>();
+}
+
+// ---- M4 skeleton ------------------------------------------------------------------------
+
+/// A session with one open connection on a stand-in server (no network): a catalog with schema
+/// `shop` and its table `orders`, writable or read-only.
+fn m4_session(read_only: bool) -> Session {
+    use dbee_core::{Catalog, RelKind, SchemaInfo, TableInfo};
+    let mut s = session();
+    let orders = TableInfo {
+        table: TableRef { schema: "shop".into(), name: "orders".into() },
+        kind: RelKind::Table,
+        columns: Vec::new(),
+        primary_key: Vec::new(),
+        unique_keys: Vec::new(),
+        foreign_keys: Vec::new(),
+        estimated_rows: Some(5),
+        no_edit_reason: None,
+    };
+    let catalog = Catalog { schemas: vec![SchemaInfo { name: "shop".into(), system: false, tables: vec![orders] }], default_schema: None };
+    let conn: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+    let mut info = conn.info().clone();
+    info.read_only = read_only;
+    let c = crate::Connected {
+        id: s.state.take_connection_id(),
+        config: dbee_config::ConnectionConfig { database: "shop".into(), ..Default::default() },
+        info,
+        dialect: dbee_sql::Dialect::Postgres,
+        catalog: Arc::new(catalog),
+        lost: false,
+        browse: crate::turns::InTurn::new(conn),
+        query: None,
+        query_database: CurrentDatabase::default(),
+        query_run: None,
+        session_moves: 0,
+        session_opened: 0,
+        transaction: None,
+        tunnel: None,
+        credentials: Default::default(),
+        apply_gate: None,
+    };
+    s.state.connections.push(c);
+    s.state.screen = crate::Screen::Workspace;
+    s
+}
+
+/// A query tab on the stand-in connection with one result of two rows, active.
+fn query_with_result(s: &mut Session) -> TabId {
+    let t = new_query(s, "select 1");
+    let result = dbee_core::ResultSet { rows: vec![vec![Some("1".into())], vec![Some("2".into())]], complete: true, ..Default::default() };
+    let connection = s.state.connections.first().map(|c| c.id);
+    if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
+        q.connection = connection;
+        q.results.push(crate::state::StatementOutcome::new(0..8, Arc::new(result), 3).with_statement("select 1"));
+    }
+    t
+}
+
+const M4_COMMANDS: &[(&str, &str, &[&str])] = &[
+    ("table.export", "Export Table…", &["File"]),
+    ("schema.exportTables", "Export Tables…", &["File"]),
+    ("query.export", "Export Result…", &["Query"]),
+    ("table.import", "Import into Table…", &["File"]),
+    ("schema.importNewTable", "Import as New Table…", &["File"]),
+    ("import.preview", "Preview Import", &[]),
+    ("export.cancel", "Cancel Export", &[]),
+    ("import.cancel", "Cancel Import", &[]),
+    ("database.export", "Export Database…", &["File"]),
+    ("database.import", "Import Database…", &["File"]),
+    ("database.inspectFile", "Inspect Dump File", &[]),
+    ("database.findTools", "Find Database Tools", &[]),
+    ("database.setTool", "Choose Database Tool", &[]),
+];
+
+#[test]
+fn m4_commands_are_registered_with_menus() {
+    let s = session();
+    let listed = s.commands();
+    for (id, label, menu) in M4_COMMANDS {
+        let info = listed.iter().find(|c| c.id == *id).unwrap_or_else(|| panic!("`{id}` is not registered"));
+        assert_eq!((info.label, info.menu), (*label, *menu), "{id}");
+        let spec = cmd::find(id).unwrap();
+        assert!(!spec.journal && !spec.undoable, "{id} is neither journaled nor undoable");
+    }
+    // No connection: every one of them but the two that need none is off, saying why.
+    for c in listed.iter().filter(|c| M4_COMMANDS.iter().any(|(id, _, _)| *id == c.id)) {
+        let free = ["database.inspectFile", "database.setTool"].contains(&c.id);
+        assert_eq!(c.enabled, free, "{}: {:?}", c.id, c.disabled_reason);
+        if !free {
+            assert_eq!(c.disabled_reason.as_deref(), Some(cmd::NOT_CONNECTED), "{}", c.id);
+        }
+    }
+}
+
+#[test]
+fn m4_commands_refuse_on_read_only() {
+    let s = m4_session(true);
+    for id in ["table.import", "schema.importNewTable", "import.preview", "database.import"] {
+        assert_eq!(s.enabled(id), Err(cmd::READ_ONLY.to_owned()), "{id}");
+    }
+    // Reading is fine on a read-only connection.
+    for id in ["table.export", "schema.exportTables", "database.export", "export.cancel", "import.cancel", "database.findTools"] {
+        assert_eq!(s.enabled(id), Ok(()), "{id}");
+    }
+    // A result is exported from a query tab that shows one.
+    assert_eq!(s.enabled("query.export"), Err(cmd::NO_QUERY_TAB.to_owned()));
+    let mut s = m4_session(true);
+    new_query(&mut s, "select 1");
+    assert_eq!(s.enabled("query.export"), Err(cmd::query::NO_RESULT.to_owned()));
+    query_with_result(&mut s);
+    assert_eq!(s.enabled("query.export"), Ok(()));
+    let mut s = m4_session(true);
+    let e = s.execute("database.import", json!({ "path": "/tmp/x.sql" })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "database.import".into(), why: cmd::READ_ONLY.into() });
+    // A connection the settings make read-only counts too.
+    let mut s = m4_session(false);
+    s.state.connections[0].config.read_only = true;
+    assert_eq!(s.enabled("table.import"), Err(cmd::READ_ONLY.to_owned()));
+}
+
+#[test]
+fn m4_commands_name_a_wrong_param() {
+    let mut s = m4_session(false);
+    let query = query_with_result(&mut s);
+    let c = s.state.connections[0].id;
+    let import = s.state.open_import(c, crate::cmd::import::ImportInto::Table(TableRef { schema: "shop".into(), name: "orders".into() }));
+    s.state.active = Some(query);
+    // A wrong param is named.
+    for (id, params) in [
+        ("table.export", json!({ "schema": "shop", "table": "orders", "path": "/tmp/o.csv", "format": "xlsx" })),
+        ("table.export", json!({ "schema": "shop", "path": "/tmp/o.csv" })),
+        ("import.preview", json!({ "tab": import.0, "path": "/tmp/in.csv", "rows": 101 })),
+        (
+            "schema.importNewTable",
+            json!({ "schema": "shop", "path": "/tmp/in.json", "newColumns": [{ "from": "a", "name": "a", "type": "text); DROP TABLE t; --" }] }),
+        ),
+        ("import.preview", json!({ "tab": query.0, "path": "/tmp/in.csv" })),
+        ("table.import", json!({ "schema": "shop", "table": "orders", "path": "/tmp/in.csv", "columns": [{ "table": "id", "from": true }] })),
+        ("database.import", json!({ "path": "/tmp/shop.dump" })),
+        ("database.export", json!({ "path": "/tmp/shop.dump", "format": "zip" })),
+        ("database.setTool", json!({ "family": "sqlite", "path": null })),
+    ] {
+        assert!(matches!(s.execute(id, params.clone()), Err(EngineError::BadParams { .. })), "{id} {params}");
+    }
+    // Nothing runs, so a cancel sends nothing; that is no error.
+    for id in ["export.cancel", "import.cancel"] {
+        assert_eq!(s.execute(id, json!({})).unwrap(), Outcome::Done(json!({ "job": null, "sent": false })), "{id}");
+    }
+}
+
+/// `dialog: true` opens the import page only for something rows can go into: a table of the
+/// catalog, a schema of it.
+#[test]
+fn import_dialog_refuses_what_takes_no_rows() {
+    let mut s = m4_session(false);
+    let mut view = s.state.connections[0].catalog.schemas[0].tables[0].clone();
+    view.table.name = "recent".into();
+    view.kind = dbee_core::RelKind::View;
+    Arc::make_mut(&mut s.state.connections[0].catalog).schemas[0].tables.push(view);
+    for (id, params, says) in [
+        ("table.import", json!({ "schema": "shop", "table": "recent", "dialog": true }), "is a view"),
+        ("table.import", json!({ "schema": "shop", "table": "gone", "dialog": true }), "no table"),
+        ("table.import", json!({ "schema": "shop", "dialog": true }), "go together"),
+        ("schema.importNewTable", json!({ "schema": "elsewhere", "dialog": true }), "no schema"),
+    ] {
+        let e = s.execute(id, params).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains(says)), "{id}: {e:?}");
+    }
+    let e = s.execute("table.import", json!({ "dialog": true })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "table.import".into(), why: cmd::table::NO_TABLE_TAB.into() }, "no table tab is active");
+    assert!(s.state.tabs.is_empty(), "no tab opened");
+    let done = s.execute("schema.importNewTable", json!({ "dialog": true })).unwrap();
+    let Outcome::Done(done) = done else { panic!("{done:?}") };
+    let tab = crate::TabId(done["tab"].as_u64().unwrap());
+    assert_eq!(s.inspect()["import"]["into"], json!({ "schema": "shop", "newTable": true }), "the catalog's one schema");
+    let e = s.execute("table.import", json!({ "tab": tab.0, "dialog": true })).unwrap_err();
+    assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("shows no table")), "{e:?}");
+}
+
+/// Rows go into a table or a partitioned table, never into a view, a materialized view or a
+/// foreign table: the engine says why for a relation of each kind, and `table.import` refuses
+/// those with the same kind named.
+#[test]
+fn what_takes_no_rows_is_said_by_its_kind() {
+    use dbee_core::RelKind;
+    let mut s = m4_session(false);
+    let mut info = s.state.connections[0].catalog.schemas[0].tables[0].clone();
+    for (kind, name, says) in [
+        (RelKind::Table, "t", None),
+        (RelKind::PartitionedTable, "p", None),
+        (RelKind::View, "v", Some("v is a view")),
+        (RelKind::MaterializedView, "m", Some("m is a materialized view")),
+        (RelKind::ForeignTable, "f", Some("f is a foreign table")),
+    ] {
+        info.table.name = name.into();
+        info.kind = kind;
+        assert_eq!(cmd::import::import_refused(&info).as_deref(), says, "{kind:?}");
+        Arc::make_mut(&mut s.state.connections[0].catalog).schemas[0].tables.push(info.clone());
+        let opened = s.execute("table.import", json!({ "schema": "shop", "table": name, "dialog": true }));
+        match says {
+            None => assert!(opened.is_ok(), "{kind:?}: the page opens: {opened:?}"),
+            Some(says) => {
+                let what = says.trim_start_matches(name);
+                let e = opened.unwrap_err();
+                assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains(what)), "{kind:?}: {e:?}");
+            }
+        }
+    }
+}
+
+/// What the system says about a file that cannot be written is said in plain words, with what to
+/// do where there is one thing to do; never its error number.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_is_said_in_plain_words() {
+    let path = std::path::Path::new("/home/someone/ro/x.csv");
+    for (errno, says) in [
+        (13, "dbee can't write /home/someone/ro/x.csv: permission denied. Choose a folder you can write to."),
+        (2, "dbee can't write /home/someone/ro/x.csv: its folder is not there."),
+        (28, "dbee can't write /home/someone/ro/x.csv: the disk is full. Free some space, or choose another disk."),
+        (36, "dbee can't write /home/someone/ro/x.csv: its name is too long."),
+    ] {
+        let e = crate::transfers::file_failed(path, std::io::Error::from_raw_os_error(errno).to_string());
+        assert_eq!(e.to_string(), says, "{errno}");
+        assert_eq!(e.data()["path"], json!(path));
+    }
+    // A reason of dbee's own stays as it is.
+    let e = crate::transfers::file_failed(path, "it is not a folder");
+    assert_eq!(e.to_string(), "dbee can't write /home/someone/ro/x.csv: it is not a folder.");
+    // Inside the home folder the words say `~`; the data keeps the whole path.
+    use crate::transfers::as_said;
+    let home = std::path::Path::new("/home/someone");
+    assert_eq!(as_said(path, Some(home)), "~/ro/x.csv");
+    assert_eq!(as_said(home, Some(home)), "~");
+    assert_eq!(as_said(std::path::Path::new("/home/someone2/x.csv"), Some(home)), "/home/someone2/x.csv");
+    assert_eq!(as_said(path, None), "/home/someone/ro/x.csv");
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|h| h.is_absolute()) {
+        let e = crate::transfers::file_failed(&home.join("ro/x.csv"), "it is not a folder");
+        assert_eq!(e.to_string(), "dbee can't write ~/ro/x.csv: it is not a folder.");
+        assert_eq!(e.data()["path"], json!(home.join("ro/x.csv")));
+    }
+}
+
+/// A file name over 255 bytes is refused as too long, also in an isolated run, whose folder
+/// check would otherwise answer first.
+#[test]
+fn a_name_too_long_is_refused_as_too_long() {
+    let mut s = m4_session(false);
+    let inside = std::env::temp_dir();
+    let path = inside.join(format!("{}.csv", "n".repeat(300)));
+    for allowed in [None, Some(vec![inside.clone()])] {
+        s.allowed_dirs = allowed;
+        let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": path })).unwrap_err();
+        assert_eq!(e.code(), "file", "{e:?}");
+        assert_eq!(e.to_string(), "The file name is too long: 304 bytes, and a file name holds at most 255. Choose a shorter one.");
+        assert_eq!(e.data()["path"], json!(path));
+    }
+}
+
+#[test]
+fn transfer_paths_are_absolute_and_inside_an_isolated_runs_folders() {
+    let mut s = m4_session(false);
+    for path in ["~/orders.csv", "orders.csv", "./orders.csv", "/tmp/a\u{0}b.csv"] {
+        let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": path })).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("absolute path")), "{path}: {e:?}");
+    }
+    let inside = std::env::temp_dir();
+    s.allowed_dirs = Some(vec![inside.join("dbee-m4-allowed-nowhere")]);
+    let e = s.execute("table.export", json!({ "schema": "shop", "table": "orders", "path": inside.join("orders.csv") })).unwrap_err();
+    assert_eq!(e.code(), "config", "{e:?}");
+    assert_eq!(e.data()["path"], json!(inside.join("orders.csv")));
+}
+
+#[test]
+fn dialog_param_pushes_a_dialog_request() {
+    let mut s = m4_session(false);
+    let q = query_with_result(&mut s);
+    let opened = |s: &mut Session, id: &str, params: Json| -> (&'static str, Json) {
+        let done = s.execute(id, params).unwrap();
+        let mut requests = s.take_ui_requests();
+        assert_eq!(requests.len(), 1, "{id}: {requests:?}");
+        let Some(crate::UiRequest::Dialog { name, data }) = requests.pop() else { panic!("{id}: no dialog") };
+        assert_eq!(done, Outcome::Done(json!({ "dialog": name })), "{id}");
+        (name, data)
+    };
+    let (name, data) = opened(&mut s, "table.export", json!({ "schema": "shop", "table": "orders", "dialog": true }));
+    assert_eq!(name, "export");
+    assert_eq!((&data["schema"], &data["table"], &data["staged"], &data["filtered"]), (&json!("shop"), &json!("orders"), &json!(0), &json!(false)));
+    assert_eq!(data["options"], json!({ "format": "csv", "header": true, "delimiter": "," }));
+    // `shop.orders-YYYY-MM-DD-HHMM.csv`.
+    let suggested = data["suggested"].as_str().unwrap();
+    let stamp = suggested.strip_prefix("shop.orders-").and_then(|n| n.strip_suffix(".csv")).unwrap_or_else(|| panic!("{suggested}"));
+    assert!(
+        stamp.len() == 15 && stamp.bytes().enumerate().all(|(i, b)| if [4, 7, 10].contains(&i) { b == b'-' } else { b.is_ascii_digit() }),
+        "{suggested}"
+    );
+    // From a table tab: how many changes it has staged, which the export leaves out.
+    let tab = s.state.take_tab_id();
+    let connection = s.state.connection(crate::Which::Active).unwrap().id;
+    let mut t = TableTab::new(tab, connection, TableRef { schema: "shop".into(), name: "orders".into() }, vec![], PageView::default());
+    for _ in 0..3 {
+        Arc::make_mut(&mut t.edits).add_row(&dbee_core::ResultSet::default());
+    }
+    s.state.tabs.push(Tab::Table(t));
+    s.state.active = Some(tab);
+    let (_, data) = opened(&mut s, "table.export", json!({ "dialog": true }));
+    assert_eq!(data["staged"], json!(3));
+    s.state.tabs.retain(|t| t.id() != tab);
+    s.state.active = Some(q);
+    let (name, data) = opened(&mut s, "schema.exportTables", json!({ "schema": "shop", "dialog": true }));
+    assert_eq!(name, "exportTables");
+    assert_eq!(data["tables"], json!([{ "name": "orders", "kind": "table", "estimatedRows": 5 }]));
+    let (name, data) = opened(&mut s, "query.export", json!({ "dialog": true }));
+    assert_eq!(name, "queryExport");
+    assert_eq!((&data["tab"], &data["shown"], &data["complete"], &data["statement"]), (&json!(q.0), &json!(2), &json!(true), &json!("select 1")));
+    let (name, data) = opened(&mut s, "database.export", json!({ "dialog": true }));
+    assert_eq!(name, "exportDatabase");
+    assert_eq!((&data["database"], &data["tables"]), (&json!("shop"), &json!([{ "schema": "shop", "table": "orders" }])));
+    let (name, _) = opened(&mut s, "database.import", json!({ "dialog": true }));
+    assert_eq!(name, "importDatabase");
+    // A dialog for a table that is not there opens nothing.
+    assert!(matches!(s.execute("table.export", json!({ "schema": "shop", "table": "nope", "dialog": true })), Err(EngineError::BadParams { .. })));
+    // Without a table named and with no table tab active, there is nothing to export.
+    let e = s.execute("table.export", json!({ "dialog": true })).unwrap_err();
+    assert_eq!(e, EngineError::Disabled { id: "table.export".into(), why: cmd::table::NO_TABLE_TAB.into() });
+    assert!(s.take_ui_requests().is_empty());
+}
+
+/// A transfer marked running on the session's connection, as its command's job will mark it.
+fn running_transfer(s: &mut Session, kind: crate::transfers::TransferKind) -> crate::JobId {
+    let job = crate::JobId(77);
+    let connection = s.state.connections[0].id;
+    s.state.transfers.push(crate::transfers::Transfer {
+        job,
+        kind,
+        connection,
+        from: crate::transfers::TransferFrom::Table(TableRef { schema: "shop".into(), name: "orders".into() }),
+        file: Some("/tmp/orders.csv".into()),
+        started: Instant::now(),
+        stop: Arc::default(),
+        progress: Arc::default(),
+    });
+    job
+}
+
+/// A running transfer is a loss `connection.close` asks about (`needsConfirm`, `what`
+/// `transferRunning`) and stops only after the answer: `force` makes the close a job that stops
+/// it and waits for it. This stand-in transfer never ends, so the connection stays open and says
+/// so (`transferStillStopping`); once it has ended the close goes through.
+#[test]
+fn close_with_a_transfer_running_asks_then_stops_it() {
+    use crate::transfers::TransferKind;
+    let mut s = m4_session(false);
+    let job = running_transfer(&mut s, TransferKind::Export);
+    // One transfer per connection: the others are off while it runs, cancels are not.
+    assert_eq!(s.enabled("table.export"), Err(crate::transfers::EXPORT_RUNNING.to_owned()));
+    assert_eq!(s.enabled("database.import"), Err(crate::transfers::EXPORT_RUNNING.to_owned()));
+    assert_eq!(s.enabled("export.cancel"), Ok(()));
+    let name = s.state.connections[0].config.display_name();
+    let e = s.execute("connection.close", json!({})).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "transferRunning" })));
+    let said = format!("Disconnect from {name}? An export to orders.csv is still running. Disconnecting stops it, and no file is left.");
+    assert_eq!(e.to_string(), said);
+    assert_eq!(s.state.connections.len(), 1, "nothing closed");
+    assert!(!s.state.transfers[0].stop.is_set(), "nothing stopped before the answer");
+    // Cancel stops it once; an import's cancel leaves an export alone.
+    assert_eq!(s.execute("import.cancel", json!({})).unwrap(), Outcome::Done(json!({ "job": null, "sent": false })));
+    assert_eq!(s.execute("export.cancel", json!({})).unwrap(), Outcome::Done(json!({ "job": job, "sent": true })));
+    assert_eq!(s.execute("export.cancel", json!({ "job": job.0 })).unwrap(), Outcome::Done(json!({ "job": job, "sent": false, "stopping": true })));
+    assert_eq!(s.inspect()["transfers"][0]["stopping"], true);
+    // The answer: `force`.
+    let mut s = m4_session(false);
+    running_transfer(&mut s, TransferKind::DatabaseExport);
+    let stop = Arc::clone(&s.state.transfers[0].stop);
+    let r = s.run_blocking("connection.close", json!({ "force": true }), std::time::Duration::from_secs(30));
+    assert!(stop.is_set(), "the transfer was told to stop");
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("transferStillStopping"), "{r:?}");
+    assert_eq!(s.state.connections.len(), 1, "still connected");
+    s.state.transfers.clear();
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty() && s.inspect()["transfers"] == json!([]));
+    // `end` answers the transaction's question, which names the transfer too: a job that ends
+    // the transaction, then stops the transfer (the stand-in server cannot run the ROLLBACK; the
+    // servers' tests run it).
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning", "openTransaction", "queryText"]);
+    assert!(matches!(s.execute("connection.close", json!({ "end": "rollback" })), Ok(Outcome::Started(_))), "answered, not asked again");
+}
+
+#[test]
+fn inspect_has_the_m4_keys() {
+    let i = session().inspect();
+    for key in ["transfers", "tools"] {
+        assert_eq!(i[key], json!([]), "{key}");
+    }
+    assert!(i.as_object().unwrap().contains_key("lastTransfer"));
+    assert_eq!(i["lastTransfer"], Json::Null);
+    let mut s = m4_session(false);
+    running_transfer(&mut s, crate::transfers::TransferKind::DatabaseImport);
+    let t = &s.inspect()["transfers"][0];
+    assert_eq!(
+        (&t["job"], &t["kind"], &t["from"], &t["stopping"]),
+        (&json!(77), &json!("databaseImport"), &json!({ "schema": "shop", "table": "orders" }), &json!(false))
+    );
+}
+
+// ---- M4 skeleton: `connection.openDatabase` and the final shapes -------------------------------
+
+#[test]
+fn open_database_is_registered_and_needs_a_connection() {
+    let s = session();
+    let info = s.commands().into_iter().find(|c| c.id == "connection.openDatabase").expect("`connection.openDatabase` is registered");
+    assert!(info.menu.is_empty(), "no menu: the import's OPEN runs it");
+    let spec = cmd::find("connection.openDatabase").unwrap();
+    assert!(!spec.journal && !spec.undoable, "neither journaled nor undoable");
+    assert_eq!((info.enabled, info.disabled_reason.as_deref()), (false, Some(cmd::NOT_CONNECTED)));
+    // Connected, read-only or not, it is on, and its params are read.
+    for read_only in [false, true] {
+        let mut s = m4_session(read_only);
+        assert_eq!(s.enabled("connection.openDatabase"), Ok(()));
+        for params in [json!({}), json!({ "database": "" }), json!({ "database": 7 }), json!({ "database": "x", "force": "yes" })] {
+            assert!(matches!(s.execute("connection.openDatabase", params.clone()), Err(EngineError::BadParams { .. })), "{params}");
+        }
+    }
+}
+
+/// `connection.openDatabase` asks `connection.close`'s question by the same code
+/// (`close_question`): the same code and `data`, the same words after the question, its own words
+/// for what stops a transfer.
+#[test]
+fn close_question_is_one_function() {
+    use crate::cmd::connection::close_question;
+    let asked = |s: &Session| close_question(s, s.state.connections[0].id, "Open shop_new?", "Opening shop_new").err();
+    let ours = |text: String| text.replace("Opening shop_new stops it", "Disconnecting stops it");
+    let same = |s: &mut Session| {
+        let f = asked(s).expect("a question");
+        let c = s.execute("connection.close", json!({})).expect_err("a question");
+        assert_eq!(s.state.connections.len(), 1, "a question closes nothing");
+        assert_eq!((f.code(), ours(f.data().to_string())), (c.code(), c.data().to_string()), "{f:?} / {c:?}");
+        let (f, c) = (f.to_string(), c.to_string());
+        assert!(f.starts_with("Open shop_new? ") && c.starts_with("Disconnect from "), "{f} / {c}");
+        assert_eq!(
+            f.split_once("? ").map(|(_, rest)| ours(rest.to_owned())),
+            c.split_once("? ").map(|(_, rest)| rest.to_owned()),
+            "the same words after the question"
+        );
+    };
+    let mut s = m4_session(false);
+    assert!(asked(&s).is_none());
+    pending(&mut s, &["queryText"]);
+    same(&mut s);
+    pending(&mut s, &["transferRunning"]);
+    same(&mut s);
+    assert!(asked(&s).is_some_and(|e| e.to_string().contains("Opening shop_new stops it")), "{:?}", asked(&s));
+    pending(&mut s, &["openTransaction"]);
+    same(&mut s);
+}
+
+/// The database commands' `data` as the wire carries it: `ToolState` with its `refusal`, each
+/// error code with its `data`, `database.inspectFile`'s facts, and the database export's dialog
+/// data. What is checked is what a derive can get wrong: renames,
+/// camelCase, keys absent or null when unknown, cuts.
+#[test]
+fn database_error_data_shapes() {
+    use crate::cmd::database::{
+        Cause, DatabaseError, DumpKind, DumpSource, FileFacts, MadeBy, ObjectCounts, Refusal, ToolFailed, ToolState, Versions,
+    };
+    use crate::transfers::Words;
+    let refusal = Refusal {
+        why: Words::new("sandboxed", "This build runs in a sandbox."),
+        what_to_do: Words::new("useAnotherBuild", "Use the .deb, .rpm or AppImage build."),
+    };
+    let refusal_json = json!({ "why": refusal.why, "whatToDo": refusal.what_to_do });
+    // ToolState: every key, `refusal` null when nothing is known to refuse.
+    let none = serde_json::to_value(ToolState::default()).unwrap();
+    let mut keys: Vec<&str> = none.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["chosen", "family", "formats", "found", "install", "needs", "refusal", "sandboxed", "tlsNote"]);
+    assert_eq!(none["refusal"], Json::Null);
+    let tools = ToolState { family: "postgres".into(), refusal: Some(refusal.clone()), ..Default::default() };
+    let mut s = m4_session(false);
+    let id = s.state.connections[0].id;
+    s.state.tools.push((id, tools.clone()));
+    assert_eq!(s.inspect()["tools"], json!([{ "connection": id, "tools": serde_json::to_value(&tools).unwrap() }]));
+    assert_eq!(s.inspect()["tools"][0]["tools"]["refusal"], refusal_json);
+
+    // Each code with its `data`; the message is the error's words.
+    let versions = Versions { file: "PostgreSQL 18".into(), server: "PostgreSQL 14".into() };
+    let failed = ToolFailed {
+        tool: "psql".into(),
+        exit: Some(3),
+        first_line: "ERROR: role \"shop_owner\" does not exist".into(),
+        known: Some(Cause::RoleMissing),
+        object: Some("shop_owner".into()),
+        versions: Some(versions.clone()),
+    };
+    let made_by = MadeBy { tool: "pg_dump".into(), version: Some("18.7".into()) };
+    let cases = [
+        (DatabaseError::ToolMissing(Box::new(tools.clone())), "toolMissing", serde_json::to_value(&tools).unwrap()),
+        (DatabaseError::ToolRefused(refusal.clone()), "toolRefused", refusal_json.clone()),
+        (
+            DatabaseError::ToolFailed(failed.clone()),
+            "toolFailed",
+            json!({ "tool": "psql", "exit": 3, "firstLine": failed.first_line, "known": "roleMissing", "object": "shop_owner",
+                    "versions": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" } }),
+        ),
+        (
+            DatabaseError::ToolFailed(ToolFailed { tool: "mysql".into(), exit: None, first_line: "killed".into(), ..Default::default() }),
+            "toolFailed",
+            json!({ "tool": "mysql", "exit": null, "firstLine": "killed" }),
+        ),
+        (
+            DatabaseError::DumpMismatch { file_kind: DumpKind::MysqlSql, connection_kind: "postgres".into() },
+            "dumpMismatch",
+            json!({ "fileKind": "mysqlSql", "connectionKind": "postgres" }),
+        ),
+        (
+            DatabaseError::DumpRefused {
+                why: Words::new("notADumpStatement", "a statement no dump tool writes"),
+                object: None,
+                statement: Some("ALTER SYSTEM".into()),
+                line: Some(4120),
+                what_to_do: Words::new("useADump", "Use a file a dump tool made."),
+            },
+            "dumpRefused",
+            json!({ "why": { "code": "notADumpStatement", "message": "a statement no dump tool writes" }, "statement": "ALTER SYSTEM", "line": 4120,
+                    "whatToDo": { "code": "useADump", "message": "Use a file a dump tool made." } }),
+        ),
+        (DatabaseError::DumpIncomplete { made_by: made_by.clone() }, "dumpIncomplete", json!({ "madeBy": { "tool": "pg_dump", "version": "18.7" } })),
+    ];
+    for (error, code, data) in cases {
+        assert_eq!(error.code(), code);
+        let e = error.into_error("the words");
+        assert_eq!((e.code(), e.data(), e.to_string()), (code, data, "the words".to_owned()));
+    }
+    // `object` cut at 256 characters: it comes from a tool's output.
+    let long = ToolFailed { object: Some("é".repeat(1000)), ..failed };
+    let object = DatabaseError::ToolFailed(long).into_error("x").data()["object"].as_str().unwrap().to_owned();
+    assert_eq!(object.chars().count(), 256);
+
+    // `database.inspectFile`'s facts.
+    let facts = FileFacts {
+        kind: DumpKind::PgArchive,
+        compressed: false,
+        source: Some(DumpSource { engine: "PostgreSQL".into(), version: Some("18.7".into()), database: Some("shop".into()) }),
+        made_by: Some(made_by),
+        made: Some("2026-12-04 14:32".into()),
+        archive_format: Some("1.16".into()),
+        complete: None,
+        tables: Some(vec![TableRef { schema: "shop".into(), name: "orders".into() }]),
+        objects: Some(ObjectCounts { tables: 48, views: 3, ..Default::default() }),
+        fits: true,
+        why: None,
+        what_to_do: None,
+        tool: None,
+        older_target: Some(versions),
+        suggested_name: Some("shop_2026_12_04".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&facts).unwrap(),
+        json!({
+            "kind": "pgArchive", "compressed": false,
+            "source": { "engine": "PostgreSQL", "version": "18.7", "database": "shop" },
+            "madeBy": { "tool": "pg_dump", "version": "18.7" }, "made": "2026-12-04 14:32", "archiveFormat": "1.16",
+            "complete": null,
+            "tables": [{ "schema": "shop", "table": "orders" }],
+            "objects": { "tables": 48, "views": 3, "routines": 0, "triggers": 0, "events": 0 },
+            "fits": true, "why": null, "whatToDo": null, "tool": null,
+            "olderTarget": { "file": "PostgreSQL 18", "server": "PostgreSQL 14" },
+            "suggestedName": "shop_2026_12_04",
+        })
+    );
+    let plain = FileFacts { kind: DumpKind::Sql, ..Default::default() };
+    let plain = serde_json::to_value(&plain).unwrap();
+    for absent in ["archiveFormat", "tables", "objects", "olderTarget"] {
+        assert!(plain.get(absent).is_none(), "{absent} only when known: {plain}");
+    }
+    for (kind, name) in [
+        (DumpKind::PgArchive, "pgArchive"),
+        (DumpKind::PgSql, "pgSql"),
+        (DumpKind::MysqlSql, "mysqlSql"),
+        (DumpKind::MariadbSql, "mariadbSql"),
+        (DumpKind::SqliteSql, "sqliteSql"),
+        (DumpKind::SqliteDatabase, "sqliteDatabase"),
+        (DumpKind::Sql, "sql"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
+    }
+
+    // The new dialog-data fields: `needsTool17` (database export) and `differs` (query export).
+    let dialog = |s: &mut Session, id: &str| {
+        s.execute(id, json!({ "dialog": true })).unwrap();
+        match s.take_ui_requests().pop() {
+            Some(crate::UiRequest::Dialog { data, .. }) => data,
+            other => panic!("{id}: {other:?}"),
+        }
+    };
+    // Not known before a search chose a tool, unless the server is 17 or newer.
+    assert_eq!(dialog(&mut s, "database.export")["needsTool17"], Json::Null);
+    query_with_result(&mut s);
+    assert_eq!(dialog(&mut s, "query.export")["differs"], json!([]));
+}
+
+/// The export dialog's data names the tool the connection's export runs and its family before
+/// any search has run; SQLite, which runs none, has neither.
+#[test]
+fn the_database_export_dialog_names_its_tool_and_family() {
+    use dbee_config::DbKind;
+    let mut s = m4_session(false);
+    for (kind, family, tool) in [
+        (DbKind::Postgres, json!("postgres"), json!("pg_dump")),
+        (DbKind::MySql, json!("mysql"), json!("mysqldump")),
+        (DbKind::MariaDb, json!("mariadb"), json!("mariadb-dump")),
+        (DbKind::Sqlite, Json::Null, Json::Null),
+    ] {
+        s.state.connections[0].config.kind = kind;
+        s.execute("database.export", json!({ "dialog": true })).unwrap();
+        let data = match s.take_ui_requests().pop() {
+            Some(crate::UiRequest::Dialog { data, .. }) => data,
+            other => panic!("{kind:?}: {other:?}"),
+        };
+        assert!(data["tool"].is_null(), "{kind:?}: no search has run");
+        assert_eq!((&data["family"], &data["toolName"]), (&family, &tool), "{kind:?}");
+    }
+}
+
+/// In an isolated run a tool path (`database.setTool`) lies in the run's folders or in
+/// `DBEE_TOOLS_PATH`'s ([`Session::tool_dirs`]); elsewhere it is a `config` error naming it.
+#[test]
+fn tool_paths_in_an_isolated_run_lie_in_its_folders() {
+    let base = std::env::temp_dir().join(format!("dbee-m4-70-tools-{}", std::process::id()));
+    let (home, tools, elsewhere) = (base.join("home"), base.join("tools"), base.join("elsewhere"));
+    for dir in [&home, &tools, &elsewhere] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut s = m4_session(false);
+    let set = |s: &mut Session, path: &std::path::Path| s.execute("database.setTool", json!({ "family": "postgres", "path": path }));
+    // Taken: past the folder check (its search runs as a job).
+    let taken = |r: Result<Outcome, EngineError>| !matches!(r, Err(EngineError::Db { code: "config", .. }) | Err(EngineError::BadParams { .. }));
+    // Not isolated: any absolute path is taken.
+    assert!(taken(set(&mut s, &elsewhere.join("pg_dump"))));
+    s.allowed_dirs = Some(vec![home.clone()]);
+    let e = set(&mut s, &elsewhere.join("pg_dump")).unwrap_err();
+    assert_eq!((e.code(), e.data()["path"].clone()), ("config", json!(elsewhere.join("pg_dump"))), "{e:?}");
+    assert!(matches!(set(&mut s, &tools.join("pg_dump")), Err(EngineError::Db { code: "config", .. })));
+    s.set_tool_dirs(vec![tools.clone()]);
+    for inside in [home.join("bin/pg_dump"), tools.join("pg_dump")] {
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        assert!(taken(set(&mut s, &inside)), "{inside:?}");
+    }
+    // Forgetting the pick names no path.
+    assert!(taken(s.execute("database.setTool", json!({ "family": "postgres", "path": null }))));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// The shapes of words as `{code, message}` (`why`, `whatToDo`, each
+/// `differs` item, each warning), `inspectFile.tool`, a running transfer's `step`, the results'
+/// `warnings` with the old-damage codes, and a statement the server rejected during a database
+/// import.
+#[test]
+fn words_warnings_and_step_shapes() {
+    use crate::cmd::database::{DatabaseError, FileFacts, Refusal, ToolFound, ToolState};
+    use crate::transfers::{Step, TransferKind, Warning, WarningCode, Words};
+    let words = |code: &str, message: &str| json!({ "code": code, "message": message });
+    let refusal = Refusal {
+        why: Words::new("verifyFullWithoutCa", "pg_dump cannot check the server's name without a CA file."),
+        what_to_do: Words::new("setCaFile", "Set a CA file in the connection's TLS settings."),
+    };
+    // A found tool that does not fit says why in words too.
+    let found = ToolFound {
+        tool: "pg_dump".into(),
+        version: "16.4".into(),
+        path: "/usr/bin/pg_dump".into(),
+        fits: false,
+        why: Some(Words::new("tooOld", "older than 18")),
+    };
+    assert_eq!(serde_json::to_value(&found).unwrap()["why"], words("tooOld", "older than 18"));
+
+    // `database.inspectFile`: `why` and `whatToDo` words or null, and `tool` null unless a tool is
+    // needed (a Postgres archive: `pg_restore`).
+    let plain = serde_json::to_value(FileFacts::default()).unwrap();
+    assert_eq!((&plain["why"], &plain["whatToDo"], &plain["tool"]), (&Json::Null, &Json::Null, &Json::Null));
+    assert!(plain.as_object().unwrap().contains_key("tool"), "`tool` is always there: {plain}");
+    let tool = ToolState { family: "postgres".into(), refusal: Some(refusal.clone()), ..Default::default() };
+    let archive = FileFacts {
+        fits: false,
+        why: Some(Words::new("otherEngine", "This file is a PostgreSQL archive; this connection is MySQL.")),
+        what_to_do: Some(Words::new("useOtherEngine", "Import it into a PostgreSQL connection.")),
+        tool: Some(tool.clone()),
+        ..Default::default()
+    };
+    let archive = serde_json::to_value(&archive).unwrap();
+    assert_eq!(archive["why"], words("otherEngine", "This file is a PostgreSQL archive; this connection is MySQL."));
+    assert_eq!(archive["whatToDo"], words("useOtherEngine", "Import it into a PostgreSQL connection."));
+    assert_eq!(archive["tool"], serde_json::to_value(&tool).unwrap());
+
+    // `dumpRefused`: words, the statement cut at its first 120 characters, the line.
+    let long = format!("ALTER SYSTEM SET work_mem = '{}'", "9".repeat(300));
+    let e = DatabaseError::DumpRefused {
+        why: Words::new("changesServer", "The file changes the server's settings."),
+        object: Some("work_mem".into()),
+        statement: Some(long.clone()),
+        line: Some(12),
+        what_to_do: Words::new("removeStatement", "Remove that statement from the file."),
+    }
+    .into_error("x");
+    assert_eq!(
+        (e.code(), e.data()),
+        (
+            "dumpRefused",
+            json!({
+                "why": words("changesServer", "The file changes the server's settings."),
+                "object": "work_mem",
+                "statement": long.chars().take(120).collect::<String>(),
+                "line": 12,
+                "whatToDo": words("removeStatement", "Remove that statement from the file."),
+            })
+        )
+    );
+
+    // Warnings: `{code, object?, message}`.
+    let codes: Vec<Json> = WarningCode::ALL.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
+    assert_eq!(
+        codes,
+        [
+            "sequenceNotAdvanced",
+            "foreignKeyDamagedInFile",
+            "settingNotCopied",
+            "sessionSettingsUnknown",
+            "columnRenamed",
+            "eventsLeftOut",
+            "routinesLeftOut",
+            "zoneNotNamed"
+        ]
+        .map(|c| json!(c))
+    );
+    let w = Warning { code: WarningCode::ColumnRenamed, object: Some("id_2".into()), message: "It was renamed.".into() };
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "object": "id_2", "message": "It was renamed." }));
+    let w = Warning { object: None, ..w };
+    assert_eq!(serde_json::to_value(&w).unwrap(), json!({ "code": "columnRenamed", "message": "It was renamed." }));
+
+    // A running transfer's `step`, and `cancellable` false only while committing.
+    let mut s = m4_session(false);
+    running_transfer(&mut s, TransferKind::DatabaseImport);
+    let shown = |s: &Session| {
+        let t = &s.inspect()["transfers"][0];
+        (t["step"].clone(), t["cancellable"].clone())
+    };
+    assert_eq!(shown(&s), (Json::Null, json!(true)));
+    for (step, id, cancellable) in [(Step::Committing, "committing", false), (Step::Cleaning, "cleaning", true)] {
+        s.state.transfers[0].progress.set_step(Some(step));
+        assert_eq!(shown(&s), (json!(id), json!(cancellable)), "{id}");
+    }
+
+    // `query.export`'s dialog: `why` as words, `differs` a list of them.
+    let mut s = m4_session(false);
+    query_with_result(&mut s);
+    s.execute("query.export", json!({ "dialog": true })).unwrap();
+    let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    // A complete result is written from its rows: nothing says why it would not run again.
+    assert_eq!((&data["why"], &data["rerun"], &data["complete"]), (&Json::Null, &json!(false), &json!(true)), "{data}");
+    assert_eq!(data["differs"], json!([]));
+    let keys = [
+        "complete",
+        "database",
+        "differs",
+        "folder",
+        "options",
+        "rerun",
+        "result",
+        "rowsSeen",
+        "shown",
+        "sqlTable",
+        "statement",
+        "suggested",
+        "tab",
+        "transactionOpen",
+        "why",
+    ];
+    assert_eq!(keys_of(&data), keys, "{data}");
+    let differs: Vec<Words> = serde_json::from_value(json!([words("sessionSettingsUnknown", "Other settings may differ.")])).unwrap();
+    assert_eq!(differs, [Words::new("sessionSettingsUnknown", "Other settings may differ.")]);
+}
+
+/// A refusal is its two lines of words; its case's code is `why.code`, not a key of its own.
+#[test]
+fn refusal_has_no_code_of_its_own() {
+    let r = serde_json::to_value(crate::cmd::database::Refusal::default()).unwrap();
+    assert_eq!(keys_of(&r), ["whatToDo", "why"], "{r}");
+}
+
+/// `server` means the same under every command: one `data` shape, what is unknown absent.
+#[test]
+fn server_errors_share_one_shape() {
+    let rejected = dbee_driver::DbError::Server(Box::new(dbee_driver::ServerError {
+        code: "23505".into(),
+        code_label: None,
+        message: "duplicate key value violates unique constraint \"orders_pkey\"".into(),
+        detail: None,
+        hint: Some("h".into()),
+        position: None,
+        meaning: None,
+    }));
+    let e = crate::transfers::db_failed(&rejected);
+    assert_eq!(e.code(), "server");
+    let d = e.data();
+    assert_eq!(keys_of(&d), ["hint", "message", "serverCode"], "{d}");
+    assert_eq!((&d["serverCode"], &d["hint"]), (&json!("23505"), &json!("h")));
+}
+
+/// `known`'s values on the wire, as a tool's failure gives them.
+#[test]
+fn known_causes_serialize_as_before() {
+    use crate::cmd::database::Cause;
+    for (k, name) in [
+        (Cause::ConnectionLost, "connectionLost"),
+        (Cause::DiskFull, "diskFull"),
+        (Cause::RoleMissing, "roleMissing"),
+        (Cause::DefinerMissing, "definerMissing"),
+        (Cause::DefinerNotAllowed, "definerNotAllowed"),
+        (Cause::LockTimeout, "lockTimeout"),
+        (Cause::ArchiveTooNew, "archiveTooNew"),
+        (Cause::AuthPlugin, "authPlugin"),
+        (Cause::Deadlock, "deadlock"),
+        (Cause::PasswordWrong, "passwordWrong"),
+        (Cause::DatabaseMissing, "databaseMissing"),
+    ] {
+        assert_eq!(serde_json::to_value(k).unwrap(), json!(name));
+    }
+}
+
+/// The database export's dialog proposes `<database>-YYYY-MM-DD-HHMM.dump` (the archive is the
+/// default format), named by the same rules as the table exports' files.
+#[test]
+fn export_database_dialog_suggests_a_file_name() {
+    let mut s = m4_session(false);
+    s.execute("database.export", json!({ "dialog": true })).unwrap();
+    let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    let suggested = data["suggested"].as_str().unwrap_or_default().to_owned();
+    let stamp = suggested.strip_prefix("shop-").and_then(|r| r.strip_suffix(".dump")).unwrap_or_default();
+    assert_eq!(stamp.len(), "2026-12-05-1430".len(), "{data}");
+    assert!(stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-'), "{suggested}");
+    // A database name that holds a separator is still one file name.
+    s.state.connections[0].config.database = "a/b%".into();
+    s.execute("database.export", json!({ "dialog": true })).unwrap();
+    let Some(crate::UiRequest::Dialog { data, .. }) = s.take_ui_requests().pop() else { panic!("no dialog") };
+    assert!(data["suggested"].as_str().unwrap_or_default().starts_with("a%2Fb%25-"), "{data}");
+}
+
+fn keys_of(v: &Json) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    k.sort_unstable();
+    k
+}
+
+// ---- the close's questions -------------------------------------------------------------------
+
+/// Gives the session's connection the losses named: a running export, an open transaction on
+/// its query session, text in a query tab, a staged change in a table tab.
+fn pending(s: &mut Session, losses: &[&str]) {
+    let connection = s.state.connections[0].id;
+    for loss in losses {
+        match *loss {
+            "transferRunning" => {
+                running_transfer(s, crate::transfers::TransferKind::Export);
+            }
+            "openTransaction" => {
+                let quick: Arc<dyn dbee_driver::Connection> = Arc::new(crate::turns::tests::Quick::default());
+                s.state.connections[0].query = Some(quick);
+                s.state.connections[0].transaction = Some(crate::state::Transaction { state: dbee_driver::TransactionState::Open, tab: None });
+            }
+            "queryText" => {
+                let t = new_query(s, "select 1");
+                if let Some(Tab::Query(q)) = s.state.tab_mut(t) {
+                    q.connection = Some(connection);
+                }
+            }
+            "stagedEdits" => {
+                let t = table_tab(s);
+                if let Some(Tab::Table(t)) = s.state.tab_mut(t) {
+                    t.connection = connection;
+                }
+            }
+            other => panic!("no loss {other}"),
+        }
+    }
+}
+
+/// `connection.close` asks as before, plus a running transfer, whose sentence comes first: with a
+/// transaction its question (`needsTransactionEnd`) carries the sentences in `lost`; without one
+/// `needsConfirm`, `what` being `transferRunning` when a transfer runs. Asking closes and stops
+/// nothing.
+#[test]
+fn close_asks_the_questions_of_before_plus_the_transfer() {
+    let export = "An export to orders.csv is still running. Disconnecting stops it, and no file is left.";
+    let text = "The text of 1 query tab will be lost.";
+    let cases: [(&[&str], &str, Option<&str>, String); 5] = [
+        (&["transferRunning"], "needsConfirm", Some("transferRunning"), export.to_owned()),
+        (&["queryText", "transferRunning"], "needsConfirm", Some("transferRunning"), format!("{export} {text}")),
+        (
+            &["queryText", "stagedEdits"],
+            "needsConfirm",
+            Some("queryText"),
+            "The text of 1 query tab and the staged changes of 1 table tab will be lost.".to_owned(),
+        ),
+        (&["stagedEdits"], "needsConfirm", Some("stagedEdits"), "The staged changes of 1 table tab will be lost.".to_owned()),
+        (&["openTransaction", "queryText", "transferRunning"], "needsTransactionEnd", None, format!("{export} {text}")),
+    ];
+    for (losses, code, what, lost) in cases {
+        let mut s = m4_session(false);
+        pending(&mut s, losses);
+        let e = s.execute("connection.close", json!({})).unwrap_err();
+        assert_eq!(e.code(), code, "{losses:?}: {e}");
+        match what {
+            Some(what) => assert_eq!(e.data(), json!({ "what": what }), "{losses:?}"),
+            None => assert_eq!(e.data()["lost"], json!(lost), "{losses:?}: {}", e.data()),
+        }
+        assert!(e.to_string().ends_with(&format!(" {lost}")), "{losses:?}: {e}");
+        assert_eq!(s.state.connections.len(), 1, "{losses:?}: a question closes nothing");
+        assert!(s.state.transfers.iter().all(|t| !t.stop.is_set()), "{losses:?}: a question stops nothing");
+    }
+}
+
+/// An answered close with `end` whose transfer does not stop in time stays connected, and its
+/// `transferStillStopping` says how the transaction ended all the same: `ended`, and `note` as a
+/// close that went through says it.
+#[test]
+fn a_close_with_end_whose_transfer_does_not_stop_says_how_the_transaction_ended() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["transferRunning"]);
+    let r = s.run_blocking("connection.close", json!({ "end": "rollback" }), std::time::Duration::from_secs(30));
+    let e = match r {
+        Err(e) => e,
+        Ok(done) => panic!("closed: {done}"),
+    };
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert_eq!(e.data()["ended"], "rollback", "{}", e.data());
+    assert_eq!(e.data()["note"], crate::cmd::query::NO_TRANSACTION, "{}", e.data());
+    assert!(!s.state.connections.is_empty(), "still connected");
+}
+
+/// OPEN asks about a running transfer as a close does, and answered (`force`) it stops the
+/// transfer and waits for it: this stand-in transfer never ends, so the other database is not
+/// opened, the connection stays on its file, and `transferStillStopping` says why. Once the
+/// transfer has ended the OPEN goes through.
+#[test]
+fn an_open_whose_transfer_does_not_stop_opens_nothing() {
+    let home = dbee_testkit::temp_home(None, None);
+    let (file, other) = (home.home.join("t.sqlite"), home.home.join("other.sqlite"));
+    let config = dbee_config::ConnectionConfig { kind: dbee_config::DbKind::Sqlite, file: Some(file.clone()), ..Default::default() };
+    let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..options() }).unwrap();
+    let t = Duration::from_secs(30);
+    s.run_blocking("connection.open", json!({ "config": config, "createFile": true }), t).unwrap();
+    std::fs::write(&other, b"").unwrap();
+    running_transfer(&mut s, crate::transfers::TransferKind::Export);
+    let e = s.execute("connection.openDatabase", json!({ "database": other })).unwrap_err();
+    assert_eq!((e.code(), e.data()), ("needsConfirm", json!({ "what": "transferRunning" })));
+    assert!(e.to_string().ends_with("other.sqlite stops it, and no file is left."), "{e}");
+    assert!(!s.state.transfers[0].stop.is_set(), "nothing stopped before the answer");
+    let r = s.run_blocking("connection.openDatabase", json!({ "database": other, "force": true }), t);
+    let e = r.expect_err("not opened");
+    assert_eq!(e.code(), "transferStillStopping", "{e}");
+    assert!(e.to_string().starts_with("An export to orders.csv is still stopping, so dbee did not open other.sqlite"), "{e}");
+    assert!(s.state.transfers[0].stop.is_set(), "the transfer was told to stop");
+    assert_eq!(s.state.connections.iter().map(|c| c.config.file.clone()).collect::<Vec<_>>(), [Some(file)]);
+    s.state.transfers.clear();
+    s.run_blocking("connection.openDatabase", json!({ "database": other, "force": true }), t).unwrap();
+    assert_eq!(s.state.connections.iter().map(|c| c.config.file.clone()).collect::<Vec<_>>(), [Some(other)]);
+}
+
+/// While another database is being opened in place of a connection, no transfer of that
+/// connection can start: the OPEN stops only the transfers it was told about. Opening a new
+/// connection, or replacing another one, leaves its transfers free to start.
+#[test]
+fn no_transfer_starts_on_a_connection_being_replaced() {
+    let mut s = m4_session(false);
+    let id = s.state.connections[0].id;
+    let other = crate::ConnectionId(id.0 + 100);
+    // A side connection of the stand-in session may fail for other reasons; only `busy` counts.
+    let busy = |s: &Session| crate::transfers::side::SideConnect::of(s, id).err().is_some_and(|e| e.code() == "busy");
+    assert!(!busy(&s));
+    let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
+        stop.stopped().await;
+        let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
+        apply
+    });
+    assert!(!busy(&s), "an open of a new connection");
+    s.state.reopening = Some((job, other));
+    assert!(!busy(&s), "another connection being replaced");
+    s.state.reopening = Some((job, id));
+    assert!(busy(&s), "this connection being replaced");
+    let _ = s.jobs.stop(job);
+}
+
+/// One OPEN at a time: while an OPEN of another database runs, a second `connection.openDatabase`
+/// answers `busy`, so the first's connection stays the
+/// one held back from new transfers until that OPEN ends.
+#[test]
+fn a_second_open_while_one_replaces_a_connection_is_busy() {
+    let mut s = m4_session(false);
+    let id = s.state.connections[0].id;
+    let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
+        stop.stopped().await;
+        let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
+        apply
+    });
+    s.state.reopening = Some((job, id));
+    let e = s.execute("connection.openDatabase", json!({ "connection": id, "database": "other", "force": true })).err().unwrap();
+    assert_eq!(e.code(), "busy", "{e}");
+    assert_eq!(s.state.reopening, Some((job, id)));
+    let gated = crate::transfers::side::SideConnect::of(&s, id).err().is_some_and(|e| e.code() == "busy");
+    assert!(gated, "the first OPEN's connection is still held back");
+    let _ = s.jobs.stop(job);
+}
+
+/// A MySQL-family `database.export` of rows only opens no side connection of the engine's (the
+/// tool connects itself, and needs no control connection), and is held back all the same while an OPEN replaces its connection; so is every
+/// other engine's.
+#[test]
+fn a_database_export_waits_while_its_connection_is_being_replaced() {
+    for kind in [dbee_config::DbKind::MySql, dbee_config::DbKind::MariaDb, dbee_config::DbKind::Postgres] {
+        let mut s = m4_session(false);
+        s.state.connections[0].config.kind = kind;
+        let id = s.state.connections[0].id;
+        let job = s.spawn_attempt(crate::cmd::connection::OPEN, |stop| async move {
+            stop.stopped().await;
+            let apply: crate::Apply = Box::new(|_: &mut Session| Ok(crate::cmd::ignored()));
+            apply
+        });
+        s.state.reopening = Some((job, id));
+        let path = std::env::temp_dir().join(format!("dbee-never-written-{}.sql", std::process::id()));
+        let e = s.execute("database.export", json!({ "connection": id, "path": path, "format": "sql", "what": "data" })).err().unwrap();
+        assert_eq!(e.code(), "busy", "{kind:?}: {e}");
+        assert!(e.to_string().contains("in place of this one"), "{kind:?}: {e}");
+        assert!(!path.exists());
+        let _ = s.jobs.stop(job);
+    }
+}
+
+/// Nothing pending: no question, the close closes.
+#[test]
+fn close_with_nothing_pending_needs_no_answer() {
+    let mut s = m4_session(false);
+    assert!(matches!(s.execute("connection.close", json!({})), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty());
+}
+
+/// Without a transfer running, `force` closes whatever is pending at once, as before.
+#[test]
+fn forced_close_is_unchanged() {
+    let mut s = m4_session(false);
+    pending(&mut s, &["openTransaction", "queryText", "stagedEdits"]);
+    assert!(matches!(s.execute("connection.close", json!({ "force": true })), Ok(Outcome::Done(_))));
+    assert!(s.state.connections.is_empty());
+}
+
+/// A reconnect stops its own connection's jobs and leaves every transfer running: its own, which
+/// runs on a connection of its own, and another connection's. Only one connection opens through
+/// the commands; the second is the first's copy, put in the state.
+#[test]
+fn reconnect_stops_only_its_own_jobs() {
+    use crate::transfers::{Started, TransferFrom, TransferKind};
+    let home = dbee_testkit::temp_home(None, None);
+    let config = dbee_config::ConnectionConfig { kind: dbee_config::DbKind::Sqlite, file: Some(home.home.join("t.sqlite")), ..Default::default() };
+    let mut s = Session::new(SessionOptions { drivers: dbee_drivers::all(), ..options() }).unwrap();
+    let t = Duration::from_secs(30);
+    s.run_blocking("connection.open", json!({ "config": config, "createFile": true }), t).unwrap();
+    let a = s.state.connections[0].id;
+    let mut other = s.state.connections[0].clone();
+    other.id = s.state.take_connection_id();
+    let b = other.id;
+    s.state.connections.push(other);
+    let start = |s: &mut Session, connection| {
+        let stop = Arc::new(crate::jobs::Stop::default());
+        let started = Started {
+            kind: TransferKind::Export,
+            connection,
+            from: TransferFrom::Schema("main".into()),
+            file: None,
+            stop: Arc::clone(&stop),
+            progress: Arc::default(),
+        };
+        crate::transfers::start(s, "schema.exportTables", started, |_| std::future::pending::<Result<Json, EngineError>>(), |_| {});
+        stop
+    };
+    let stop_b = start(&mut s, b);
+    let stop_a = start(&mut s, a);
+    // A query run of its own on the reconnected connection: stopped.
+    let own = Arc::new(crate::jobs::Stop::default());
+    let run = s.spawn_stoppable_job("test.pending", Arc::clone(&own), async { std::future::pending::<crate::Apply>().await });
+    s.state.connections[0].query_run = Some(QueryRun { job: run, stop: Arc::clone(&own) });
+    s.run_blocking("connection.reconnect", json!({ "connection": a.0 }), t).unwrap();
+    assert!(!stop_b.is_set(), "the other connection's transfer runs on");
+    assert!(!stop_a.is_set(), "the reconnected connection's own transfer runs on");
+    assert!(own.is_set(), "the reconnected connection's run is stopped");
+    assert_eq!(s.state.transfers.iter().map(|t| t.connection).collect::<Vec<_>>(), [b, a]);
+}
+
+/// A transfer whose job panics is no longer listed once the job has ended, and `lastTransfer`
+/// says how it ended: the connection does not say "an export is running" until it is closed.
+#[test]
+fn a_transfer_whose_job_panics_is_no_longer_listed() {
+    let mut s = m4_session(false);
+    let connection = s.state.connections[0].id;
+    let started = crate::transfers::Started {
+        kind: crate::transfers::TransferKind::Export,
+        connection,
+        from: crate::transfers::TransferFrom::Table(TableRef { schema: "shop".into(), name: "orders".into() }),
+        file: Some("/tmp/orders.csv".into()),
+        stop: Arc::default(),
+        progress: Arc::default(),
+    };
+    let work = move |_| async move {
+        if connection.0 < u64::MAX {
+            panic!("the transfer panics on purpose");
+        }
+        Ok::<Json, EngineError>(json!({}))
+    };
+    let job = crate::transfers::start(&mut s, "test.transfer", started, work, |_| {});
+    assert_eq!(s.state.transfers.len(), 1);
+    let r = s.wait(job, Duration::from_secs(30));
+    assert_eq!(r.as_ref().map_err(EngineError::code).err(), Some("internal"), "{r:?}");
+    assert!(s.state.transfers.is_empty(), "no longer listed");
+    assert_eq!(s.state.last_transfer.as_ref().map(|l| (l["job"].clone(), l["code"].clone())), Some((json!(job), json!("internal"))));
 }

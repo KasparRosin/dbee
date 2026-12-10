@@ -109,7 +109,7 @@ impl Input<'_> {
         let (font, hidden) = (self.font, self.password);
         let mut layouter = move |ui: &Ui, text: &dyn TextBuffer, _wrap: f32| -> Arc<Galley> {
             let shown = if hidden { dots(text.as_str()) } else { text.as_str().to_owned() };
-            ui.fonts_mut(|f| f.layout_job(font.job_as_written(&shown, colour)))
+            ui.fonts_mut(|f| f.layout_job(font.job_data(&shown, colour)))
         };
         // The words stay this far in whatever the edge does, so nothing moves with focus; a
         // prefix and a space before them push them further in.

@@ -5,7 +5,7 @@
 //!   on one line: a longer one is cut short, and reads whole on hover;
 //! - the filter bar ([`crate::filter_bar`]);
 //! - the table bar ([`TableBar`]): REFRESH, "+ Row" (the new row is selected and scrolled to), the rows' count with COUNT or
-//!   COUNT ROWS, IMPORT and EXPORT (off until M4), and at its right end the value panel's toggle
+//!   COUNT ROWS, IMPORT and EXPORT, and at its right end the value panel's toggle
 //!   (`value-toggle`, `ui.toggleValuePanel`). A page load that has run 300 ms shows CANCEL in
 //!   REFRESH's place and LOADING with its timer in the count's; a count that has run 300 ms shows
 //!   COUNTING with its timer. The timers count from the frame that first saw the job
@@ -73,6 +73,7 @@ use crate::paging::{BAR_H, Paging, count_text, cut_note, edits_text, page_text};
 use crate::quiet::Watch;
 use crate::theme::size::{BAR_LINE, NOTE_BAR_H, NOTE_BAR_PAD_X};
 use crate::theme::{self, Text};
+use crate::transfers::ExportCell;
 use crate::{DbeeApp, structure_view, value_panel};
 
 /// The commands that load a page (or read the structure), whose database errors the tab's band
@@ -228,6 +229,29 @@ fn shown_rows(page: u64, rows: usize) -> Option<(u64, u64)> {
     (rows > 0).then(|| (before.saturating_add(1), before.saturating_add(rows as u64)))
 }
 
+/// The table bar's EXPORT for `tab`: running while the connection's export was
+/// started from this tab or for its table, off while another transfer runs or while
+/// `table.export` can't run (the reason in plain words), else ready (a click opens the dialog).
+fn export_cell(session: &dbee_engine::Session, tab: &dbee_engine::TableTab) -> ExportCell {
+    use dbee_engine::transfers::TransferFrom;
+    if let Some(t) = crate::transfers::running(session.state()) {
+        let ours = match &t.from {
+            TransferFrom::Tab(from) => *from == tab.id,
+            TransferFrom::Table(table) => *table == tab.table,
+            TransferFrom::Schema(_) | TransferFrom::Database(_) => false,
+        };
+        return if ours && t.kind.is_export() {
+            ExportCell::running(&crate::transfers::Snapshot::of(t), "table.export")
+        } else {
+            ExportCell::off(crate::transfers::words(t.kind.running_reason()))
+        };
+    }
+    match session.enabled("table.export") {
+        Ok(()) => ExportCell::ready("table.export"),
+        Err(why) => ExportCell::off(crate::transfers::words(&why)),
+    }
+}
+
 /// Tags what the table bar drew, says on hover why something is off, and gives the command its
 /// click asked for.
 fn table_bar_tags(
@@ -236,6 +260,7 @@ fn table_bar_tags(
     words: (&str, &str),
     why: (Option<&str>, Option<&str>, Option<&str>),
     (open, narrow): (bool, bool),
+    (export, import_off): (&ExportCell, Option<&str>),
 ) -> Option<(&'static str, Json)> {
     let (rows, count) = words;
     let (refresh_blocked, add_blocked, count_blocked) = why;
@@ -280,10 +305,14 @@ fn table_bar_tags(
         tags.tag_value("table-loading", &r, "Loading");
     }
     if let Some(r) = shown.import {
-        tags.tag_value_as("table-import", &r, "Import", false);
+        let r = match import_off {
+            Some(why) => r.hint_disabled(why),
+            None => r.hint("Import rows from a CSV or JSON file"),
+        };
+        tags.tag_value_as("table-import", &r, "Import", import_off.is_none());
     }
     if let Some(r) = shown.export {
-        tags.tag_value_as("table-export", &r, "Export", false);
+        export.tag(tags, "table-export", r);
     }
     if let Some(r) = shown.value {
         value_panel::tag_toggle(tags, r, open, narrow);
@@ -294,6 +323,8 @@ fn table_bar_tags(
         TableAsked::AddRow => ("row.add", json!({})),
         TableAsked::Count => ("table.count", json!({})),
         TableAsked::Value => ("ui.toggleValuePanel", json!({})),
+        TableAsked::Export => return export.click(json!({ "dialog": true })),
+        TableAsked::Import => ("table.import", json!({ "dialog": true })),
     })
 }
 
@@ -341,7 +372,7 @@ fn structure_bar_tags(shown: TableShown, tags: &mut Tags, facts: &str, refresh_b
         TableAsked::Refresh => ("table.refresh", json!({})),
         TableAsked::Cancel => ("table.cancel", json!({})),
         // The structure state has none of these.
-        TableAsked::AddRow | TableAsked::Count | TableAsked::Value => return None,
+        TableAsked::AddRow | TableAsked::Count | TableAsked::Value | TableAsked::Export | TableAsked::Import => return None,
     })
 }
 
@@ -686,9 +717,13 @@ pub(crate) fn show(app: &mut DbeeApp, ui: &mut egui::Ui, id: TabId) -> bool {
             value: Some(open && !narrow),
             value_off: narrow,
         };
-        let drawn = table_bar.show(&mut top);
+        let export = export_cell(session, tab);
+        let import_off = session.enabled("table.import").err().map(|why| crate::transfers::words(&why));
+        let import_off = import_off.or_else(|| crate::transfers::no_rows_into(session.state()));
+        let drawn = table_bar.show_io(&mut top, export.cell, import_off.is_none());
         let words = (count.words(shown), count_text(tab.total, estimate));
-        runs.extend(table_bar_tags(drawn, tags, (&words.0, &words.1), (refresh_blocked, edit_blocked.as_deref(), count_blocked), (open, narrow)));
+        let why = (refresh_blocked, edit_blocked.as_deref(), count_blocked);
+        runs.extend(table_bar_tags(drawn, tags, (&words.0, &words.1), why, (open, narrow), (&export, import_off.as_deref())));
         // Under the table bar down to the paging bar: the band and the grid, with the value panel
         // at their right while it shows.
         let below = top.available_rect_before_wrap().top().min(split);

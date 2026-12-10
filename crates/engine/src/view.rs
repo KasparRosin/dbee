@@ -184,6 +184,8 @@ impl<'a> Grid<'a> {
                 let shown = q.shown_result()?;
                 Some(Grid { tab: q.id, data: &shown.result, order: shown.order(), edits: None, selection: q.selection, first: 1 })
             }
+            // The import page's grid is its draft's rows, not a selectable grid of the engine's.
+            Tab::Import(_) => None,
         }
     }
 

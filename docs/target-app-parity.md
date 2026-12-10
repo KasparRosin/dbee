@@ -1,12 +1,12 @@
 # Target app parity
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-26 · **Change:** minor ("Performance": the one place for the sort's numbers) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-08 · **Change:** major (the stage is alpha, next beta, set by the maintainer; the File formats dimension graded from M4's import and export; Performance: the export's timing paragraph removed; the other numbers kept) · **Target:** Beekeeper Studio 5.5.7
 
 ## Summary
 
-dbee covers the daily workflow on PostgreSQL, MySQL, MariaDB and SQLite files: connect (a server also through an SSH tunnel), find a table, filter it, read its JSON, follow a foreign key, edit rows, run queries and copy results. It works end to end in the real window: the M1 day on Postgres (`apps/dbee/tests/m1_day.rs`) and the M2 day on MySQL through SSH, MariaDB and a SQLite file (`apps/dbee/tests/m2_day.rs`), measured. There is no file export or import yet (M4).
+dbee covers the daily workflow on PostgreSQL, MySQL, MariaDB and SQLite files: connect (a server also through an SSH tunnel), find a table, filter it, read its JSON, follow a foreign key, edit rows, run queries and copy results. It works end to end in the real window: the M1 day on Postgres (`apps/dbee/tests/m1_day.rs`) and the M2 day on MySQL through SSH, MariaDB and a SQLite file (`apps/dbee/tests/m2_day.rs`), measured. File export and import, for all four engines, are built and tested (`apps/dbee/tests/m4_day.rs` and the suites in [file-format-parity.md](file-format-parity.md)); the File formats dimension is graded from them, at ~40 % (estimated). The overall figure is not raised for it.
 
-Overall parity with Beekeeper Studio: **~30 % (estimated)**, from the weights and dimension scores below. Breadth comes from grading Beekeeper's observed feature list row by row. Readiness stays low until dbee has been used on real databases (a day of real use on the maintainer's own databases, the last check of M1 and of M2).
+Overall parity with Beekeeper Studio: **~30 % (estimated)**, from the weights and dimension scores below (the sum is 31.6 % with the File formats dimension; the figure is kept at ~30 %, erring low). Breadth comes from grading Beekeeper's observed feature list row by row. Readiness stays low until dbee has been used on real databases (a day of real use on the maintainer's own databases, the last check of M1 and of M2).
 
 ## Readiness by audience
 
@@ -14,7 +14,7 @@ Overall parity with Beekeeper Studio: **~30 % (estimated)**, from the weights an
 |---|---|---|---|
 | Developer querying a local SQLite file | ~30 % (estimated): the daily workflow on a file (`dbee <file>`, a dropped file, Open with), not yet used on real files | not estimated yet | file export and import (M4), a table editor, saved queries and history |
 | Backend developer on Postgres/MySQL | ~35 % (estimated): the daily workflow on Postgres, MySQL and MariaDB, not yet used on real databases | not estimated yet | file export and import (M4), a table editor, saved queries and history |
-| Data analyst exporting results | ~10 % (estimated): copies of up to 8 MiB only | not estimated yet | file export (M4), results past 10,000 rows |
+| Data analyst exporting results | ~10 % (estimated): copies of up to 8 MiB, and export of a whole result to CSV, JSON, JSON Lines or SQL (`apps/dbee/tests/m4_day.rs`); the figure is not raised yet, as the export has not been used on real databases | not estimated yet | file export (M4), results past 10,000 rows |
 
 ## What we measured against and how
 
@@ -41,10 +41,10 @@ Beekeeper Studio 5.5.7, observed black-box in a sandbox, using synthetic databas
 | Connections | 15 | 62 % (7.5 of 12 rows; estimated) | ~45 % (estimated) | not estimated yet | Done: read-only mode, test, save with name, colour and passwords, saved and recent lists with a filter, Fill from URL. Partial: no socket mode or IAM; SSL without client certificates; SSH without a jump host; no Copy URL. Missing: a sample database, team workspaces. Also on every engine: the database type's cards, the server's databases listed under the Database field, a database file opened from the command line or a drop. `crates/engine/tests/connection.rs`, `crates/ui-egui/tests/connections.rs`, `m1_day` step 1, `m2_day`. |
 | Navigation | 10 | 50 % (3 of 6; estimated) | ~40 % (estimated) | not estimated yet | Done: the schema tree, quick search. Partial: the tree's filter and refresh only; tabs without reopen or restore. Missing: database switcher, several windows. Ctrl+P finds saved connections too, and switches to one. `crates/ui-egui/tests/workspace.rs`, `m1_day` step 2, `m2_day`. |
 | Query | 20 | 32 % (3.5 of 11; estimated) | ~25 % (estimated) | not estimated yet | Done: run all and run current, several result sets, errors. Partial: the editor has no autocomplete. Missing: manual transactions (a transaction a script opens itself is shown as IN TRANSACTION and asked about when its tab or the connection closes, and a failed one offers ROLLBACK; there is no manual mode and no Begin or Commit control), saved queries, history, Vim keymap and wrap, find, run to file, AI shell. On MySQL and MariaDB a query tab's database chip. `crates/ui-egui/tests/query_tab.rs`, `m1_day` step 7, `m2_day`. |
-| Results | 10 | 33 % (1 of 3; estimated) | ~30 % (estimated) | M4 | Done: copy as TSV (with or without header), CSV, JSON, Markdown. Missing: downloads. `crates/ui-egui/tests/clipboard.rs`. |
+| Results | 10 | 33 % (1 of 3; estimated) | ~30 % (estimated) | M4 | Done: copy as TSV (with or without header), CSV, JSON, Markdown. The result bar's EXPORT writes a result to CSV, JSON, JSON Lines or SQL (`crates/ui-egui/tests/transfers.rs`); the area is not regraded. `crates/ui-egui/tests/clipboard.rs`. |
 | Data | 25 | 59 % (6.5 of 11; estimated) | ~45 % (estimated) | not estimated yet | Done: the filter builder (any number of filters, raw `WHERE`), paging with counts, following a foreign key. Partial: the grid has no tooltips; editing has no copy as SQL, and rows have no clone; the value panel (pretty JSON, copy, a selected row as its JSON object, the draft of the cell being edited) stands in for two rows, the edit modal and the JSON row viewer, but a value past 32 KiB is read-only in it, and a row is shown there, not edited; copy has no SQL or IN list formats; columns resize only. Missing: quick filter. `crates/ui-egui/tests/table_tab.rs`, `editing.rs`, `value_panel.rs`, `m1_day` steps 3–6, `m2_day`. |
 | Structure | 8 | 40 % (2 of 5; estimated) | ~30 % (estimated) | not estimated yet | Partial: a table tab's STRUCTURE shows its columns (with defaults and keys), indexes, foreign keys and the keys that reference it, and its triggers, read-only, on all four engines; a foreign key opens its table. Missing: editing the structure, a new table. `crates/ui-egui/tests/structure.rs`, `m1_day` step 2d. |
-| Import/export | 7 | 0 % (0 of 3) | 0 % | M4 | Not started ([gaps.md](gaps.md) 1). |
+| Import/export | 7 | 0 % (0 of 3) | 0 % | M4 | Not regraded: the three catalog rows are in the observation notes, outside the repository, and the breadth is graded against them; until then it stays 0 %. What is built, row by row of file format: [file-format-parity.md](file-format-parity.md). What is left: [gaps.md](gaps.md) 90 to 92, 94 and 95. |
 | Tools | 3 | 0 % (0 of 2) | 0 % | not estimated yet | Backup, restore and plugins not started. |
 | App | 2 | 12 % (0.5 of 4; estimated) | ~10 % (estimated) | not estimated yet | Partial: dbee's own light and dark themes, or the system's choice (View > Theme). Missing: zoom, help menus. `crates/ui-egui/tests/theme.rs`. |
 
@@ -59,12 +59,12 @@ Features, weighted by area: **42 %**, put at **~38 % (estimated)**.
 | UI | 12 | ~45 % | estimated | [ui-parity.md](ui-parity.md): 24 elements graded, 3 done and 19 partial |
 | Performance | 8 | ~30 % | estimated | dbee meets its own M1 targets (measured, below), but a frame passes 16.7 ms at about 100 columns in most runs. Beekeeper's timings were not measured, so there is no side-by-side. |
 | Stability | 8 | ~25 % | estimated | Never-crash rules and the panic guard; the command-sequence fuzz at 20,000 steps (again on 2026-11-06, seed 1793954111563178215) and every command with empty params pass (measured). No use on real databases yet. |
-| File formats (import/export) | 4 | 0 % | measured | none ([file-format-parity.md](file-format-parity.md)) |
+| File formats (import/export) | 4 | ~40 % | estimated (set below the 56 % count of grades because nothing was used on real databases and only Linux was run) | [file-format-parity.md](file-format-parity.md): 9 formats, 18 cells, 2 done and 16 partial (10 of 18, 56 %, a count of the grades); run on Linux only |
 | Localization | 4 | 0 % | measured | English only ([localization-parity.md](localization-parity.md)) |
 | Platforms | 2 | ~25 % | estimated | Linux x86_64 built, packaged and run; macOS, Windows, FreeBSD and the other Linux builds built in the first test release (2026-10-29), not run except Windows ARM64 ([hardware-parity.md](hardware-parity.md)) |
 | Ecosystem and AI | 2 | ~25 % | estimated | The localhost control channel drives every command and the window (`docs/control-protocol.md`); the CLI's database commands are planned; no AI features |
 
-Weighted: 0.40 × 38 + 0.20 × 20 + 0.12 × 45 + 0.08 × 30 + 0.08 × 25 + 0.02 × 25 + 0.02 × 25 = **30.0 %**, given as **~30 % (estimated)**.
+Weighted: 0.40 × 38 + 0.20 × 20 + 0.12 × 45 + 0.08 × 30 + 0.08 × 25 + 0.02 × 25 + 0.02 × 25 = **30.0 %** without the File formats dimension. With it (0.04 × 40 = 1.6) the sum is 31.6 %. The overall figure stays **~30 % (estimated)**: the grades behind the 1.6 points are of code not yet used on real databases.
 
 ## Performance
 
@@ -124,7 +124,7 @@ The control channel (`dbee --control <port>`) reaches every command and drives t
 
 ## Stage
 
-Pre-alpha. M1 and M2 are built: five of the six alpha gate rows pass, on all four engines ([roadmap.md](roadmap.md)), and file export (M4, after the M3 redesign) is the sixth. Both wait for a day of real use on the maintainer's own databases.
+Alpha, next beta (set by the maintainer). M1, M2 and M4 are built: all six alpha gate rows work end to end, on all four engines ([roadmap.md](roadmap.md)); the sixth, export to a file, is measured by `apps/dbee/tests/m4_day.rs`.
 
 ## Effort and calibration
 
@@ -155,6 +155,8 @@ Beekeeper Studio's own timings; dbee on macOS, Windows and FreeBSD; a day of rea
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer; the Stage section no longer says the stage waits for a day of real use. The overall parity and every dimension are unchanged. |
+| 2026-12-07 | minor | Import and export are built: File formats dimension ~40 % (estimated; the count of grades is 10 of 18, 56 %) from 0 %; the overall ~30 % not raised (the sum is 31.6 % with it); the Import/export area's breadth not regraded (its catalog rows are in the notes outside the repository); the stage paragraph says all six alpha gate rows work end to end. The export's timing paragraph is removed: it had no date, machine or runs a reader can check. |
 | 2026-11-26 | minor | "Performance": the sort's paragraph keeps the numbers of the build as it is and is their one place ([decisions.md](decisions.md) points here); the timing test makes one case at a time (444 MiB at its peak, measured) and the numbers held. |
 | 2026-11-26 | minor | "Performance": the sort's cost measured again, a text's first 256 characters now folded once and kept: texts that are the same there but for case took 559 ms and 1.81 s with every comparison folding them (at a load average of 0.64 / 1.22 / 1.74), and take 36 ms and 81 ms; the worst case found is 0.31 s, for texts that fill a run's 256 MiB. |
 | 2026-11-25 | minor | "Performance": the sort's timing is of `dbee_core::sort::order`, not of the command or a frame; measured again after numbers are read once, with the digit-string cases and texts that differ at their end. |

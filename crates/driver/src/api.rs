@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use dbee_sql::Dialect;
 use dbee_ssh::Tunnel;
 pub use futures_util::future::BoxFuture;
 
+use crate::transfer::{Progress, RowsOut, StreamEnd};
 use crate::{ApplyError, ApplyGate, DbError};
 
 /// What every driver call returns: a future that fails with a [`DbError`].
@@ -175,6 +176,10 @@ pub enum Purpose {
     Browse,
     /// A query tab's statements.
     Query,
+    /// An export's or an import's statements. MySQL and MariaDB: the
+    /// browse connection's strict `sql_mode` with `NO_BACKSLASH_ESCAPES`, `autocommit = 0`, and no
+    /// schema tracking. Postgres and SQLite set it up as [`Purpose::Query`].
+    Transfer,
 }
 
 /// Where and how to connect. `password` is the database password (never stored in `config`);
@@ -219,11 +224,75 @@ pub trait Driver: Send + Sync + 'static {
     fn list_connection<'a>(&'a self, _target: Target<'a>) -> DbFuture<'a, Option<Arc<dyn Connection>>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// SQLite only; other drivers refuse. Copies the database in the file `from` into `to`, a
+    /// file that is empty or not there yet, with SQLite's own `VACUUM INTO`, through a connection
+    /// of its own that opens `from` read-only as [`Driver::connect`] opens a file and may attach
+    /// no file but `to`. The copy holds what was committed in `from` when it started, with the
+    /// rowids, `sqlite_sequence`, `sqlite_stat1` and the header's settings; SQLite carries no WAL
+    /// mode over and does not sync the copy. `allowed_dirs` as in [`Target`]. `stopped` is asked
+    /// while it runs: once it answers `true` the copy ends in [`DbError::Cancelled`], and what it
+    /// wrote into `to` is the caller's to remove.
+    fn copy_file<'a>(&'a self, _from: &'a Path, _to: &'a Path, _allowed_dirs: Option<&'a [PathBuf]>, _stopped: Stopped) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::Other("only SQLite copies a database file".into())) })
+    }
+
+    /// SQLite only; other drivers refuse. Makes the database in `file`, a new empty file, from
+    /// `sql`, the text of a `.sql` file (no NUL in it), run by SQLite itself statement by
+    /// statement on a connection of its own, which may attach and detach no file, load no
+    /// extension and move none of SQLite's own files; anything else the text does, it does to
+    /// `file`, its schema table included. Each statement's length is added to `progress.bytes`
+    /// as it is run. Then the file is closed, opened again as [`Driver::connect`] opens a file
+    /// and checked by SQLite (`PRAGMA integrity_check`, `PRAGMA foreign_key_check`): what the
+    /// checks found is in the answer. The first statement SQLite refuses ends it in its error;
+    /// `stopped` is asked as it runs and ends it in [`DbError::Cancelled`]. A file it failed on
+    /// is the caller's to remove.
+    fn run_file<'a>(
+        &'a self,
+        _file: &'a Path,
+        _sql: String,
+        _allowed_dirs: Option<&'a [PathBuf]>,
+        _progress: Arc<Progress>,
+        _stopped: Stopped,
+    ) -> DbFuture<'a, FileRan> {
+        Box::pin(async { Err(DbError::Other("only SQLite runs a .sql file itself".into())) })
+    }
+}
+
+/// Asked while a long driver call runs: `true` stops it.
+pub type Stopped = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What [`Driver::run_file`] made of a `.sql` file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileRan {
+    /// The text ended inside a transaction it began (its `COMMIT` missing, as in a file cut
+    /// short): closing the file rolled that transaction back, and nothing was checked.
+    pub unfinished: bool,
+    /// Why the database the text made does not pass SQLite's check: it does not open again as a
+    /// database, or `PRAGMA integrity_check`'s first line. `None` when it passes.
+    pub damaged: Option<String>,
+    /// Rows whose foreign keys reference nothing, if any.
+    pub dangling: Option<Dangling>,
+}
+
+/// Rows whose foreign keys reference nothing (`PRAGMA foreign_key_check`): how many, and the
+/// first one's table and the table it references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dangling {
+    pub rows: u64,
+    pub table: String,
+    pub parent: String,
 }
 
 /// An open connection. Operations on it never interleave; dropping the last handle closes it.
 pub trait Connection: Send + Sync + 'static {
     fn info(&self) -> &ServerInfo;
+    /// The SHA-256 of the certificate the server showed in the TLS handshake and the connection's
+    /// check accepted; `None` without TLS, and for a driver that keeps none (MySQL's and
+    /// MariaDB's keep it).
+    fn tls_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
     /// The SQL rules of the server this connection reached.
     fn dialect(&self) -> Dialect;
     /// The connection has ended; every further operation fails with [`DbError::ConnectionLost`].
@@ -234,6 +303,13 @@ pub trait Connection: Send + Sync + 'static {
     fn run<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet>;
     /// Columns untyped (table pages take them from the catalog).
     fn run_untyped<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, ResultSet>;
+    /// [`Connection::run`], with what a SQL file needs to write each kept value as the literal of
+    /// its own type, for an engine whose values each keep one whatever their column declares
+    /// (SQLite), counted against `limits.max_bytes` with the rows. `None` from drivers whose
+    /// values take their column's type.
+    fn run_holding_literals<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, (ResultSet, Option<crate::HeldLiterals>)> {
+        Box::pin(async move { Ok((self.run(sql, limits).await?, None)) })
+    }
     /// The first cell of the first row as an unsigned integer (a count).
     fn scalar_u64<'a>(&'a self, sql: &'a str) -> DbFuture<'a, u64>;
     fn load_catalog(&self) -> DbFuture<'_, Catalog>;
@@ -249,11 +325,42 @@ pub trait Connection: Send + Sync + 'static {
     }
     /// All or nothing; each statement must change exactly one row. Stops before COMMIT if `gate` is cancelled.
     fn apply<'a>(&'a self, statements: &'a [String], gate: &'a ApplyGate) -> BoxFuture<'a, Result<u64, ApplyError>>;
+    /// Runs `sql`, exactly one statement, and sends its columns into `out`, then its rows in
+    /// batches of at most [`BATCH_ROWS`](crate::transfer::BATCH_ROWS) rows and
+    /// [`BATCH_BYTES`](crate::transfer::BATCH_BYTES) (a larger row is a batch of its own), holding
+    /// no more than the batch it fills and one row while `out` is full: a reader that is behind
+    /// holds the driver, and through it the server, back. Runs in the session's transaction when
+    /// one is open; stopped through [`Connection::canceller`]. A reader that goes away ends it in
+    /// [`DbError::Cancelled`]; each driver says what that leaves of the connection. Drivers that do
+    /// not stream refuse.
+    fn stream<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(async { Err(DbError::Other("this connection cannot stream rows yet".into())) })
+    }
+    /// [`Connection::stream`], each value sent as the engine's own SQL literal of the value as it
+    /// is stored, NULL as `None`: for an engine whose values each keep a type of their own,
+    /// whatever their column declares (SQLite), so that a file of `INSERT`s loads back the same
+    /// types and values. Drivers whose values take their column's type refuse.
+    fn stream_literals<'a>(&'a self, _sql: &'a str, _out: RowsOut) -> DbFuture<'a, StreamEnd> {
+        Box::pin(async { Err(DbError::Other("this connection cannot stream values as SQL literals".into())) })
+    }
+    /// Sets the session setting `name` to `value`, both sent as bound values in one statement,
+    /// so no text of theirs is read as SQL and no session setting changes how they are read.
+    /// Drivers without settings of this kind refuse.
+    fn set_setting<'a>(&'a self, _name: &'a str, _value: &'a str) -> DbFuture<'a, ()> {
+        Box::pin(async { Err(DbError::Other("this connection has no settings set by value".into())) })
+    }
     /// Whether the session is in a transaction, as the server reported it at the end of the last
     /// operation: Postgres in each ReadyForQuery, MySQL and MariaDB in each OK and EOF packet (an
     /// error's packet has no report, so the driver asks with a ping), SQLite in its autocommit flag.
     /// No statement is sent. `Unknown` when the driver cannot tell, as on a closed connection.
     fn transaction(&self) -> BoxFuture<'_, TransactionState>;
+    /// Ends the session for sure, whatever state its last operation left it in: every later
+    /// operation fails with [`DbError::ConnectionLost`], and a transaction left open is rolled
+    /// back. A server's session ends with its socket, and a server rolls back what a session
+    /// left open when the session ends; SQLite rolls back in-process. For a caller that must
+    /// know an operation that failed half-way changed nothing before it says so, when the
+    /// connection may no longer carry a `ROLLBACK` (a protocol exchange that went out of step).
+    fn close(&self) -> BoxFuture<'_, ()>;
 }
 
 /// The error of a cancel request that was not delivered within [`CONNECT_TIMEOUT`].

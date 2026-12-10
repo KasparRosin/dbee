@@ -48,6 +48,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("mysql", Class::Driver),
     ("sqlite", Class::Driver),
     ("drivers", Class::Registry),
+    ("dump", Class::Layer(4)),
+    ("transfer", Class::Layer(4)),
     ("engine", Class::Layer(5)),
     ("ui-egui", Class::Layer(6)),
     ("mcp", Class::Layer(6)),
@@ -274,8 +276,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "core", "testkit", "sql", "config", "ssh", "update", "driver", "pg", "mysql", "sqlite", "drivers", "engine", "ui-egui", "mcp",
-                "dbee", "cli", "xtask"
+                "core", "testkit", "sql", "config", "ssh", "update", "driver", "pg", "mysql", "sqlite", "drivers", "dump", "transfer", "engine",
+                "ui-egui", "mcp", "dbee", "cli", "xtask"
             ]
         );
         assert!(INTRA_LAYER_ORDER.is_empty());

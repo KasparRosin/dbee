@@ -145,6 +145,15 @@ impl App {
         App::launch(root, home, db, shots, &[], ports)
     }
 
+    /// [`App::start`] that looks for the database tools (`pg_dump`, `mysqldump`) in `tools`, as
+    /// `DBEE_TOOLS_PATH` names them: an isolated run looks nowhere else.
+    pub fn start_with_tools(root: &Path, home: &Path, db: &TestDb, shots: &'static str, tools: &OsStr) -> App {
+        let port = free_port();
+        let mut command = command(root, home, db, shots, port);
+        command.env("DBEE_TOOLS_PATH", tools);
+        App::spawned(command, home, shots, port)
+    }
+
     /// The app on `home` with `env` set and no allowed targets: not an isolated run, so the
     /// update check's own rules decide whether it checks. It opens no connection in these tests;
     /// its manifest source must be a listener of the test's own on `127.0.0.1`, or none.
@@ -270,8 +279,11 @@ impl App {
         [r[0], r[1], r[2], r[3]]
     }
 
+    /// `ui.click` on `id`; a click on a widget drawn on when it was asked for must land (the
+    /// window says whether the widget was still there and on when the press came).
     pub fn click(&mut self, id: &str) {
-        self.ok("ui.click", json!({ "id": id }));
+        let r = self.ok("ui.click", json!({ "id": id }));
+        assert!(r["on"] != true || r["landed"] == true, "the click on `{id}` did not land: the widget was gone or off when the press came ({r})");
     }
 
     /// The widgets of `ids` that were drawn lie inside the window, and no two overlap (by more

@@ -55,6 +55,10 @@ impl Connection for InTurn {
         self.conn.info()
     }
 
+    fn tls_fingerprint(&self) -> Option<[u8; 32]> {
+        self.conn.tls_fingerprint()
+    }
+
     fn dialect(&self) -> Dialect {
         self.conn.dialect()
     }
@@ -78,6 +82,13 @@ impl Connection for InTurn {
         Box::pin(async move {
             let _turn = self.turn().await;
             self.conn.run_untyped(sql, limits).await
+        })
+    }
+
+    fn run_holding_literals<'a>(&'a self, sql: &'a str, limits: Limits) -> DbFuture<'a, (ResultSet, Option<dbee_driver::HeldLiterals>)> {
+        Box::pin(async move {
+            let _turn = self.turn().await;
+            self.conn.run_holding_literals(sql, limits).await
         })
     }
 
@@ -121,6 +132,11 @@ impl Connection for InTurn {
             let _turn = self.turn().await;
             self.conn.transaction().await
         })
+    }
+
+    /// Not in turn: a close must reach a connection whose operation holds the turn.
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.conn.close()
     }
 }
 
@@ -246,6 +262,10 @@ pub(crate) mod tests {
         }
         fn transaction(&self) -> BoxFuture<'_, TransactionState> {
             Box::pin(async { TransactionState::Idle })
+        }
+
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
         }
     }
 }

@@ -7,11 +7,16 @@
 
 use std::convert::Infallible;
 
+use crate::cell::Column;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::cell::{Column, TypeClass};
-use crate::json;
+// The JSON values are the export's (`formats::json`): a copy and an export write a value alike.
+#[cfg(test)]
+use crate::cell::TypeClass;
+use crate::formats::Sink;
+use crate::formats::csv::{self, CsvOptions, CsvWriter, Delimiter, delimited_fields};
+use crate::formats::json::ObjectWriter;
+#[cfg(test)]
+use crate::formats::json::{ESCAPE_CHUNK, is_number as is_json_number, push_string as push_json_string, string as json_string};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,9 +146,11 @@ pub fn render_within<C: Cells + ?Sized>(format: CopyFormat, columns: &[Column], 
     let guess = bytes.saturating_add(count.saturating_mul(3)).saturating_add(names);
     let mut out = Out::new(budget, guess.min(budget).min(MAX_RESERVE));
     let done = match format {
-        CopyFormat::Tsv => delimited(&mut out, columns, cells, false, push_tsv, b'\t'),
-        CopyFormat::TsvWithHeader => delimited(&mut out, columns, cells, true, push_tsv, b'\t'),
-        CopyFormat::Csv => delimited(&mut out, columns, cells, true, push_csv, b','),
+        CopyFormat::Tsv => delimited(&mut out, columns, cells, false, Fields::Tsv),
+        CopyFormat::TsvWithHeader => delimited(&mut out, columns, cells, true, Fields::Tsv),
+        CopyFormat::Csv => {
+            delimited(&mut out, columns, cells, true, Fields::Csv(CsvWriter::new(CsvOptions { delimiter: Delimiter::Comma, header: true })))
+        }
         CopyFormat::Json => json(&mut out, columns, cells),
         CopyFormat::Markdown => markdown(&mut out, columns, cells),
     };
@@ -259,37 +266,48 @@ impl Out {
     }
 }
 
-type Field = fn(&mut Out, &str) -> Result<(), Over>;
+impl Sink for Out {
+    type Error = Over;
 
-fn delimited<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C, header: bool, field: Field, sep: u8) -> Result<(), Over> {
-    if header {
-        for (i, c) in columns.iter().enumerate() {
-            if i > 0 {
-                out.push_byte(sep)?;
-            }
-            field(out, &c.name)?;
+    fn push_str(&mut self, s: &str) -> Result<(), Over> {
+        Out::push_str(self, s)
+    }
+
+    fn push_byte(&mut self, b: u8) -> Result<(), Over> {
+        Out::push_byte(self, b)
+    }
+
+    fn push_repeated(&mut self, b: u8, n: usize) -> Result<(), Over> {
+        Out::push_repeated(self, b, n)
+    }
+}
+
+/// How a delimited copy writes a record's fields.
+enum Fields {
+    /// TSV: tab-separated, NULL and the empty string both an empty field.
+    Tsv,
+    /// CSV as an export writes it: NULL an empty field, the empty string `""`.
+    Csv(CsvWriter),
+}
+
+impl Fields {
+    fn record(&self, out: &mut Out, each: impl FnOnce(&mut dyn FnMut(Option<&str>) -> Result<(), Over>) -> Result<(), Over>) -> Result<(), Over> {
+        match self {
+            Fields::Tsv => delimited_fields(out, b'\t', each, push_tsv),
+            Fields::Csv(w) => w.fields(out, each),
         }
+    }
+}
+
+fn delimited<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C, header: bool, fields: Fields) -> Result<(), Over> {
+    if header {
+        fields.record(out, |f| columns.iter().try_for_each(|c| f(Some(c.name.as_str()))))?;
     }
     for row in 0..cells.rows() {
         if header || row > 0 {
             out.push_byte(b'\n')?;
         }
-        // A NULL is no text: the separators before a value are written together, so a row of
-        // many NULLs costs little more than counting them.
-        let (mut first, mut owed) = (true, 0usize);
-        cells.each(row, |v| {
-            if !std::mem::take(&mut first) {
-                owed += 1;
-            }
-            match v {
-                Some(v) => {
-                    out.push_repeated(sep, std::mem::take(&mut owed))?;
-                    field(out, v)
-                }
-                None => Ok(()),
-            }
-        })?;
-        out.push_repeated(sep, owed)?;
+        fields.record(out, |f| cells.each(row, f))?;
         out.row_done(0);
     }
     Ok(())
@@ -302,73 +320,30 @@ fn has_any(s: &str, chars: &[char]) -> bool {
 }
 
 fn push_tsv(out: &mut Out, s: &str) -> Result<(), Over> {
-    if s.starts_with('"') || has_any(s, &['\t', '\n', '\r']) { push_quoted(out, s) } else { out.push_str(s) }
-}
-
-fn push_csv(out: &mut Out, s: &str) -> Result<(), Over> {
-    if has_any(s, &[',', '"', '\n', '\r']) { push_quoted(out, s) } else { out.push_str(s) }
-}
-
-/// `s` in double quotes, each `"` in it doubled.
-fn push_quoted(out: &mut Out, s: &str) -> Result<(), Over> {
-    out.push_byte(b'"')?;
-    for (i, part) in s.split('"').enumerate() {
-        if i > 0 {
-            out.push_str("\"\"")?;
-        }
-        out.push_str(part)?;
-    }
-    out.push_byte(b'"')
+    if s.starts_with('"') || has_any(s, &['\t', '\n', '\r']) { csv::quoted(out, s) } else { out.push_str(s) }
 }
 
 fn json<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C) -> Result<(), Over> {
     if cells.rows() == 0 {
         return out.push_str("[]");
     }
-    let names = json_names(columns);
+    let object = ObjectWriter::new(columns);
     out.push_str("[\n")?;
     for row in 0..cells.rows() {
         if row > 0 {
             out.push_str(",\n")?;
         }
         out.push_str("  ")?;
-        json_object(out, columns, &names, cells, row)?;
+        json_object(out, &object, cells, row)?;
         out.row_done(2);
     }
     out.push_str("\n]")
 }
 
-/// Each column's name as a JSON string, made once for all the rows.
-fn json_names(columns: &[Column]) -> Vec<String> {
-    columns.iter().map(|c| json_string(&c.name)).collect()
-}
-
 /// Row `row` as a JSON object on one line: every column, the row's cells, then NULL for those a
 /// short row lacks.
-fn json_object<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], names: &[String], cells: &C, row: usize) -> Result<(), Over> {
-    out.push_byte(b'{')?;
-    let mut fields = columns.iter().zip(names);
-    let field = |out: &mut Out, first: bool, (c, name): (&Column, &String), v: Option<&str>| {
-        if !first {
-            out.push_str(", ")?;
-        }
-        out.push_str(name)?;
-        out.push_str(": ")?;
-        push_json_value(out, c.class, v)
-    };
-    let mut i = 0usize;
-    cells.each(row, |v| {
-        if let Some(f) = fields.next() {
-            field(out, i == 0, f, v)?;
-            i += 1;
-        }
-        Ok(())
-    })?;
-    for f in fields {
-        field(out, i == 0, f, None)?;
-        i += 1;
-    }
-    out.push_byte(b'}')
+fn json_object<C: Cells + ?Sized>(out: &mut Out, object: &ObjectWriter, cells: &C, row: usize) -> Result<(), Over> {
+    object.write_fields(out, |f| cells.each(row, f))
 }
 
 /// Row `row` of `cells` as the object [`CopyFormat::Json`] writes for it (`{"id": 1, "name":
@@ -379,61 +354,9 @@ pub fn row_json<C: Cells + ?Sized>(columns: &[Column], cells: &C, row: usize, ma
     let mut out = Out::new(max, 0);
     out.past = Some(0);
     // Never `Over`: what does not fit is counted.
-    let _ = json_object(&mut out, columns, &json_names(columns), cells, row);
+    let _ = json_object(&mut out, &ObjectWriter::new(columns), cells, row);
     let len = out.text.len().saturating_add(out.past.unwrap_or(0));
     (out.text, len)
-}
-
-fn json_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-fn push_json_value(out: &mut Out, class: TypeClass, v: Option<&str>) -> Result<(), Over> {
-    let Some(text) = v else { return out.push_str("null") };
-    match class {
-        TypeClass::Number if is_json_number(text) => out.push_str(text),
-        TypeClass::Bool => match json_bool(text) {
-            Some(b) => out.push_str(if b { "true" } else { "false" }),
-            None => push_json_string(out, text),
-        },
-        TypeClass::Json if json::is_valid(text) => out.push_str(text),
-        _ => push_json_string(out, text),
-    }
-}
-
-/// A boolean as the engines print it: Postgres `t`/`f`, MySQL and SQLite `1`/`0`, or the words.
-fn json_bool(text: &str) -> Option<bool> {
-    match text {
-        "t" | "true" | "1" => Some(true),
-        "f" | "false" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-/// The most of a string escaped at once.
-const ESCAPE_CHUNK: usize = 64 * 1024;
-
-/// `s` as a JSON string, escaped a piece at a time (escaping is the same piece by piece), so a long
-/// string grows by at most one piece's escapes past what the budget takes.
-fn push_json_string(out: &mut Out, s: &str) -> Result<(), Over> {
-    out.push_byte(b'"')?;
-    let mut rest = s;
-    while !rest.is_empty() {
-        let mut end = rest.len().min(ESCAPE_CHUNK);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (piece, tail) = rest.split_at_checked(end).filter(|(p, _)| !p.is_empty()).unwrap_or((rest, ""));
-        let escaped = json_string(piece);
-        // Without its quotes.
-        out.push_str(escaped.get(1..escaped.len().saturating_sub(1)).unwrap_or_default())?;
-        rest = tail;
-    }
-    out.push_byte(b'"')
-}
-
-fn is_json_number(s: &str) -> bool {
-    s.trim() == s && matches!(serde_json::from_str::<Value>(s), Ok(Value::Number(_)))
 }
 
 fn markdown<C: Cells + ?Sized>(out: &mut Out, columns: &[Column], cells: &C) -> Result<(), Over> {
@@ -534,8 +457,18 @@ mod tests {
     }
     #[test]
     fn csv_with_header() {
-        assert_eq!(render(CopyFormat::Csv, &cols(), &rows()), "id,name,billing,note\n1,Ann\tB,\"{\"\"a\"\":1}\",\n2,,,\"say \"\"hi\"\"\"");
+        assert_eq!(render(CopyFormat::Csv, &cols(), &rows()), "id,name,billing,note\n1,Ann\tB,\"{\"\"a\"\":1}\",\n2,\"\",,\"say \"\"hi\"\"\"");
     }
+    /// Copy as CSV keeps NULL and the empty string apart, as a CSV export does: NULL is a bare
+    /// empty field, the empty string `""`; TSV writes both as an empty field.
+    #[test]
+    fn copy_csv_null_bare_empty_quoted() {
+        let c = [Column::untyped("a"), Column::untyped("b"), Column::untyped("")];
+        let rows = [vec![None, Some(""), Some("x")], vec![Some(""), None, None]];
+        assert_eq!(render(CopyFormat::Csv, &c, &rows), "a,b,\"\"\n,\"\",x\n\"\",,");
+        assert_eq!(render(CopyFormat::Tsv, &c, &rows), "\t\tx\n\t\t");
+    }
+
     #[test]
     fn json_types_and_nulls() {
         assert_eq!(
@@ -603,6 +536,9 @@ mod tests {
         // Number: bare when it is a JSON number.
         assert_eq!(one(TypeClass::Number, "1.50"), field("1.50"));
         assert_eq!(one(TypeClass::Number, "NaN"), field("\"NaN\""));
+        // Any JSON number, also one no double holds, digit for digit.
+        assert_eq!(one(TypeClass::Number, "1e400"), field("1e400"));
+        assert_eq!(one(TypeClass::Number, "12345678901234567890.123456789"), field("12345678901234567890.123456789"));
         // Text keeps a number-looking value a string; JSON goes in bare when valid.
         assert_eq!(one(TypeClass::Text, "1"), field("\"1\""));
         assert_eq!(one(TypeClass::LongText, "true"), field("\"true\""));
@@ -637,7 +573,11 @@ mod tests {
         pub fn delimited(columns: &[Column], rows: &[Vec<Option<&str>>], header: bool, csv: bool) -> String {
             let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
             let field = |s: &str| {
-                let q = if csv { s.contains([',', '"', '\n', '\r']) } else { s.contains(['\t', '\n', '\r']) || s.starts_with('"') };
+                let q = if csv {
+                    s.is_empty() || s == "\\." || s.contains([',', '"', '\n', '\r'])
+                } else {
+                    s.contains(['\t', '\n', '\r']) || s.starts_with('"')
+                };
                 if q { quote(s) } else { s.to_string() }
             };
             let sep = if csv { "," } else { "\t" };
@@ -661,7 +601,7 @@ mod tests {
                     TypeClass::Number if is_json_number(text) => text.to_string(),
                     TypeClass::Bool if ["t", "true", "1"].contains(&text) => "true".to_string(),
                     TypeClass::Bool if ["f", "false", "0"].contains(&text) => "false".to_string(),
-                    TypeClass::Json if json::is_valid(text) => text.to_string(),
+                    TypeClass::Json if json::is_valid(text) => text.replace(['\r', '\n'], " "),
                     _ => json_string(text),
                 }
             };
