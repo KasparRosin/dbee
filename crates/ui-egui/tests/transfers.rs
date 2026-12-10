@@ -689,6 +689,30 @@ fn several_tables_export_for_real_into_a_new_folder_and_say_their_counts() {
     }
 }
 
+/// The real `schema.exportTables` of `a`, `b` and a view `v` whose second row is an error on
+/// the server: `a` and `b` are written first, and the notice names them and `v`, and does not
+/// say that no file was written.
+#[test]
+fn a_failed_export_of_several_tables_names_the_files_it_wrote() {
+    let db = dbee_testkit::require_testdb!();
+    let (schema, _drop) = own_schema(db);
+    let boom = format!("CREATE VIEW {schema}.v AS SELECT x.id, (SELECT k.id FROM {schema}.a k WHERE x.id >= 2) AS boom FROM {schema}.a x");
+    dbee_testkit::psql(pg14_server(db), &boom).unwrap();
+    let mut ui = on_schema(db, &schema);
+    tables_dialog_of(&mut ui, &schema);
+    let folder = ui.home.home.join("partly");
+    type_folder(&mut ui, &folder);
+    ui.click("dialog-ok");
+    ui.until("the notice", |ui| ui.tag("notice").is_some());
+    let said = ui.value("notice");
+    let files = format!(" Written: {schema}.a.csv, {schema}.b.csv. Not written: {schema}.v.csv.");
+    assert!(
+        said.as_str().is_some_and(|s| s.starts_with("The export failed: ") && s.ends_with(&files) && !s.contains("No file was written")),
+        "{said}"
+    );
+    assert!(folder.join(format!("{schema}.a.csv")).exists() && folder.join(format!("{schema}.b.csv")).exists(), "the files written stay");
+}
+
 /// The folder FOLDER names is the engine's to make: a held export of several tables cancelled
 /// in the footer leaves none behind.
 #[test]
