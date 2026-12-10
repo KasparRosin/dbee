@@ -1,6 +1,6 @@
 # Importing and exporting
 
-> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-08 · **Change:** major (rewritten for developers: short steps; whole databases are exported and imported by each database's own tools; no replacing of the open database)
+> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-10 · **Change:** major (rewritten for developers: short steps; whole databases are exported and imported by each database's own tools; no replacing of the open database)
 
 dbee exports a table, several tables, a query result or a whole database, and imports a CSV, JSON or JSON Lines file into a table or as a new table, and a dump into a new database. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
 
@@ -48,7 +48,7 @@ A tab's export holds the rows the tab shows (its filters and sort, every row, no
 1. Right-click a schema in the tree and choose **Export tables…**.
 2. Tick the tables, choose FORMAT, press EXPORT.
 
-Each table is a file `<schema>.<table>.<extension>` in a new folder `<schema>-YYYY-MM-DD-HHMM`. Each file is written whole or not at all. When the export fails or you cancel, the files already written stay and the notice says which were written and which were not. The files show the database at one moment (one read-only transaction). On PostgreSQL a parent table's file holds only its own rows when its inheritance child is in the same export.
+Each table is a file `<schema>.<table>.<extension>` in a new folder `<schema>-YYYY-MM-DD-HHMM`. Each file is written whole or not at all. When the export fails or you cancel, the files already written stay and the notice says which were written and which were not (five names at most, then "and N more"). When no file was written, the folder is removed again and the notice names none. The files show the database at one moment (one read-only transaction). On PostgreSQL a parent table's file holds only its own rows when its inheritance child is in the same export.
 
 ### A query result
 
@@ -180,7 +180,7 @@ MySQL and MariaDB:
 - A file made with `--databases` or `--all-databases`, or with a `CREATE DATABASE` or `USE` line, is refused: dump one database without `--databases`. Only the file's first 64 KiB are looked at, line by line, by a line's first word: a `USE` further down, after a comment or another statement on its line, or in a file whose lines end in CR only runs as written.
 - A `DEFINER=` of another account needs the server's privilege for it; else the import fails in the server's words.
 - MariaDB: a dump of a table whose default reads a sequence does not import (error 1100).
-- MariaDB client tools without `--ssl-fp`: through SSH with a TLS mode that pins the certificate, the export or import is refused with "install newer client tools".
+- MariaDB client tools without `--ssl-fp`: through SSH with a TLS mode that pins the certificate, the export or import is refused with "Install newer MariaDB client tools", which goes on to name the other ways: SSL mode verify-full with a CA file (without SSH), or SSL mode require.
 
 SQLite:
 - A `.sql` file that is not UTF-8 (UTF-16 as Windows PowerShell 5's `>` writes it, Latin-1) or holds a NUL byte passes the dialog's first look and is refused at IMPORT, in plain words; nothing is made.
