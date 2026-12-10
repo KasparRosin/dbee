@@ -887,6 +887,19 @@ mod tests {
         assert!(n.stays, "a failure stays until closed");
     }
 
+    /// A cancel of an export of several tables after it wrote files says so in the engine's
+    /// sentence, as a result, with OPEN FOLDER on their folder; a cancel that wrote nothing says
+    /// nothing.
+    #[test]
+    fn a_cancel_after_files_were_written_names_them() {
+        let n = several_ended("cancelled", "Cancelled.").flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!((n.kind, n.text.to_string().as_str()), (Kind::Success, "Cancelled. Written: s.a.csv. Not written: s.v.csv."));
+        let a = n.action.unwrap_or_else(|| panic!("OPEN FOLDER"));
+        assert_eq!((a.label.as_str(), a.command, &a.params), ("Open folder", "ui.showInFolder", &json!({ "path": "/h/out" })));
+        let none = EngineError::Db { code: "cancelled", message: "Cancelled; nothing was written or changed.".into(), data: json!({}) };
+        assert!(matches!(ended("schema.exportTables", &json!({}), &Err(none), "", None), Some(None)), "a cancel that wrote nothing says nothing");
+    }
+
     /// A cut result's re-run that failed offers the rows the tab shows: the write the read-only
     /// run refused in the window's words, a server's error in its own; EXPORT ROWS SHOWN runs the
     /// same export with `rows: "shown"`, and the notice stays. An export of the rows shown, or a
