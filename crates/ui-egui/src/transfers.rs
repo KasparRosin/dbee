@@ -863,6 +863,27 @@ mod tests {
         assert!(failed(json!({ "message": "permission denied for table orders" })).action.is_none(), "nothing more to show");
     }
 
+    /// What an export of the table `s.a` and the view `s.v` posts when it ends with the error
+    /// `code` after `s.a.csv` was written, the error as the engine makes it: `message` its words
+    /// before those that name the files.
+    fn several_ended(code: &'static str, message: &str) -> Option<Option<Notice>> {
+        let data = json!({ "written": [{ "table": "a", "path": "/h/out/s.a.csv", "rows": 3 }],
+                           "notWritten": [{ "table": "v", "path": "/h/out/s.v.csv" }] });
+        let e = EngineError::Db { code, message: format!("{message} Written: s.a.csv. Not written: s.v.csv."), data };
+        ended("schema.exportTables", &json!({ "schema": "s", "tables": ["a", "v"], "folder": "/h/out" }), &Err(e), "", None)
+    }
+
+    /// An export of several tables that failed after it wrote files says the engine's words,
+    /// which name the files written and not written, and never that no file was written; it
+    /// stays until closed.
+    #[test]
+    fn a_failed_export_of_several_tables_names_the_files_it_wrote() {
+        let server = "more than one row returned by a subquery used as an expression (SQLSTATE 21000)";
+        let n = several_ended("server", server).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), format!("The export failed: {server} Written: s.a.csv. Not written: s.v.csv."));
+        assert!(n.stays, "a failure stays until closed");
+    }
+
     /// A cut result's re-run that failed offers the rows the tab shows: the write the read-only
     /// run refused in the window's words, a server's error in its own; EXPORT ROWS SHOWN runs the
     /// same export with `rows: "shown"`, and the notice stays. An export of the rows shown, or a
