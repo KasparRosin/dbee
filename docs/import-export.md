@@ -1,6 +1,6 @@
 # Importing and exporting
 
-> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-08 · **Change:** major (rewritten for developers: short steps; whole databases are exported and imported by each database's own tools; no replacing of the open database)
+> **Last reviewed:** 2026-12-08 · **Last updated:** 2026-12-10 · **Change:** major (rewritten for developers: short steps; whole databases are exported and imported by each database's own tools; no replacing of the open database)
 
 dbee exports a table, several tables, a query result or a whole database, and imports a CSV, JSON or JSON Lines file into a table or as a new table, and a dump into a new database. Every step below is also a command: [`control-protocol.md`](control-protocol.md) has the shapes, [`agents.md`](agents.md) an example.
 
@@ -48,7 +48,7 @@ A tab's export holds the rows the tab shows (its filters and sort, every row, no
 1. Right-click a schema in the tree and choose **Export tables…**.
 2. Tick the tables, choose FORMAT, press EXPORT.
 
-Each table is a file `<schema>.<table>.<extension>` in a new folder `<schema>-YYYY-MM-DD-HHMM`. Each file is written whole or not at all. When the export fails or you cancel, the files already written stay and the notice says which were written and which were not. The files show the database at one moment (one read-only transaction). On PostgreSQL a parent table's file holds only its own rows when its inheritance child is in the same export.
+Each table is a file `<schema>.<table>.<extension>` in a new folder `<schema>-YYYY-MM-DD-HHMM`. Each file is written whole or not at all. When the export fails or you cancel, the files already written stay and the notice says which were written and which were not (five names at most, then "and N more"). When no file was written, the folder is removed again and the notice names none. The files show the database at one moment (one read-only transaction). On PostgreSQL a parent table's file holds only its own rows when its inheritance child is in the same export.
 
 ### A query result
 
