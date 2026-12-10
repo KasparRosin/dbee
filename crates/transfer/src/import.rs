@@ -998,6 +998,12 @@ async fn roll_back(conn: &Arc<dyn Connection>, gate: &ApplyGate) -> bool {
     stopped
 }
 
+/// `e`, a statement's error, as the import ends with it: the stop when the import was stopped
+/// (`stopped`), as its cancel ends the statement that runs with the server's interrupt.
+fn stopped_or(stopped: bool, e: DbError) -> ImportFailed {
+    if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) }
+}
+
 fn sql_failed(e: ImportSqlError) -> ImportFailed {
     ImportFailed::Db(DbError::Other(e.to_string()))
 }
@@ -1024,7 +1030,7 @@ pub async fn import_rows(
     };
     // The CREATE commits on its own: a table the import made and could not fill is dropped. A
     // CREATE that fails made nothing, so nothing is dropped (a table of that name is not ours).
-    exec(conn, create).await.map_err(ImportFailed::Db)?;
+    exec(conn, create).await.map_err(|e| stopped_or(gate.end(), e))?;
     let outcome = import_into(conn, plan, gate, progress).await;
     let Err(first) = outcome else { return outcome };
     // A COMMIT whose answer was lost may have stored the rows: the table stays.
@@ -1063,7 +1069,7 @@ async fn import_into(
     // A new table's columns own no sequence: only its added id does, which takes no value.
     for c in columns.iter().filter(|c| c.class == dbee_core::TypeClass::Number && plan.create.is_none()) {
         if let Some(check) = sequence_privilege(d, &plan.table, c).map_err(sql_failed)? {
-            let found = exec(conn, &check).await.map_err(ImportFailed::Db)?;
+            let found = exec(conn, &check).await.map_err(|e| stopped_or(gate.end(), e))?;
             let fact = |i: usize| found.rows.first().and_then(|r| r.get(i)).and_then(Clone::clone).map(|v| v == "t" || v == "true");
             let (may, not_owned) = (fact(0).unwrap_or(true), fact(1).unwrap_or(false));
             if not_owned || !may {
@@ -1073,12 +1079,11 @@ async fn import_into(
             }
         }
     }
-    exec(conn, d.begin_write()).await.map_err(ImportFailed::Db)?;
+    exec(conn, d.begin_write()).await.map_err(|e| stopped_or(gate.end(), e))?;
     if let Some(create) = plan.create.as_deref().filter(|_| d.transactional_ddl())
         && let Err(e) = exec(conn, create).await
     {
-        let stopped = roll_back(conn, gate).await;
-        return Err(if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) });
+        return Err(stopped_or(roll_back(conn, gate).await, e));
     }
     let mut counts = Counts::default();
     let mut rx = batches(plan);
@@ -1200,8 +1205,7 @@ async fn import_into(
         if let Some(catch_up) = sequence_catch_up(d, &plan.table, c).map_err(sql_failed)?
             && let Err(e) = exec(conn, &catch_up).await
         {
-            let stopped = roll_back(conn, gate).await;
-            return Err(if stopped { ImportFailed::Cancelled } else { ImportFailed::Db(e) });
+            return Err(stopped_or(roll_back(conn, gate).await, e));
         }
     }
     if !gate.commit() {
