@@ -773,6 +773,8 @@ fn the_schema_row_spins_and_cancels_its_export() {
     let row = format!("tree-schema-{schema}");
     ui.until("the schema row running", |ui| ui.tag(&row).is_some_and(|t| t["value"]["running"] == json!(true)));
     ui.until("0 OF 2 in the footer", |ui| ui.tag("status-transfer-share").is_some_and(|t| t["value"].as_str().is_some_and(|s| s.contains(" of "))));
+    // The job names its table once its own connection is open: a moment after the count.
+    ui.until("the table being written in the footer", |ui| ui.tag("status-transfer-object").is_some());
     let object = ui.value("status-transfer-object");
     assert!(object.as_str().is_some_and(|o| o.starts_with(&format!("{schema}."))), "the table being written: {object}");
     ui.right_click(&row);
