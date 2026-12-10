@@ -309,9 +309,11 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             });
             Some(Notice::new(Kind::Error, text).stays().action(EXPORT_SHOWN, "query.export", shown))
         }
-        // A job that failed inside dbee: said plainly, its own words behind DETAILS.
+        // A job that failed inside dbee: said plainly, its own words behind DETAILS. Several
+        // tables may have written files before it, which its error does not list.
         Err(e) if e.code() == "internal" => {
-            let text = format!("The export stopped on an error inside dbee.{NONE_WRITTEN}");
+            let none = if command == "schema.exportTables" { "" } else { NONE_WRITTEN };
+            let text = format!("The export stopped on an error inside dbee.{none}");
             let params = json!({ "title": "The export failed", "text": text, "output": e.to_string() });
             Some(Notice::new(Kind::Error, text.as_str()).stays().action("Details", crate::output_dialog::SHOW_OUTPUT, params))
         }
