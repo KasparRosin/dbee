@@ -1030,7 +1030,9 @@ pub async fn import_rows(
     };
     // The CREATE commits on its own: a table the import made and could not fill is dropped. A
     // CREATE that fails made nothing, so nothing is dropped (a table of that name is not ours).
-    exec(conn, create).await.map_err(|e| stopped_or(gate.end(), e))?;
+    // Only the stop's own interrupt ends it as stopped: a CREATE whose answer was lost may have
+    // made the table, and stays a failure.
+    exec(conn, create).await.map_err(|e| stopped_or(gate.end() && e.is_interrupted(), e))?;
     let outcome = import_into(conn, plan, gate, progress).await;
     let Err(first) = outcome else { return outcome };
     // A COMMIT whose answer was lost may have stored the rows: the table stays.
