@@ -981,10 +981,10 @@ fn an_asking_export_changes_nothing_on_disk() {
 
 /// The third of five tables fails: the two files written before it are there, whole, and the
 /// error says which files were written and which were not, after a full stop that ends the
-/// server's words; the files of the tables not written
-/// are as they were. A destination that is a link (here to a file outside the folder) is replaced
-/// by the export's own file when its table is written, and left as it was when it is not: the
-/// linked file is never read or written, and no other name appears in the folder.
+/// server's words; the files of the tables not written are as they were. A destination that is a
+/// link (here to a file outside the folder) is replaced by the export's own file when its table
+/// is written, and left as it was when it is not: the linked file is never read or written, and
+/// no other name appears in the folder.
 #[cfg(unix)]
 #[test]
 fn the_third_of_five_tables_fails() {
