@@ -710,7 +710,8 @@ fn with_written(e: EngineError, written: Vec<Json>, not_written: &[OneTable]) ->
     let written_paths: Vec<&Path> = written.iter().filter_map(|f| f["path"].as_str()).map(Path::new).collect();
     // A stop's own words say nothing was written.
     let mut message = if code == "cancelled" { "Cancelled.".to_owned() } else { message };
-    message.push_str(&format!(" Written: {}.", named(written_paths)));
+    let stop = if message.ends_with('.') { "" } else { "." };
+    message.push_str(&format!("{stop} Written: {}.", named(written_paths)));
     if !not_written.is_empty() {
         message.push_str(&format!(" Not written: {}.", named(not_written.iter().map(|t| t.path.as_path()).collect())));
     }
