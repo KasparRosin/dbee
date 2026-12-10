@@ -2167,7 +2167,7 @@ mod job_tests {
             ("the sequences' check", Dialect::Postgres, true, None, |s| interrupts("has_sequence_privilege", s), ImportFailed::Cancelled, 0),
             ("BEGIN", Dialect::Postgres, false, None, |s| interrupts("BEGIN", s), ImportFailed::Cancelled, 0),
             ("MySQL's CREATE", Dialect::MySql, false, Some(create), |s| interrupts("CREATE", s), ImportFailed::Cancelled, 0),
-            ("START TRANSACTION after the CREATE", Dialect::MySql, false, Some(create), |s| interrupts("START TRANSACTION", s), ImportFailed::Cancelled, 1),
+            ("MySQL's start after CREATE", Dialect::MySql, false, Some(create), |s| interrupts("START TRANSACTION", s), ImportFailed::Cancelled, 1),
             ("MySQL's CREATE, its answer lost", Dialect::MySql, false, Some(create), lost, ImportFailed::Db(DbError::ConnectionLost), 0),
         ];
         let mut wrong = Vec::new();
