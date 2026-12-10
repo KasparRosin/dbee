@@ -980,7 +980,8 @@ fn an_asking_export_changes_nothing_on_disk() {
 }
 
 /// The third of five tables fails: the two files written before it are there, whole, and the
-/// error says which files were written and which were not; the files of the tables not written
+/// error says which files were written and which were not, after a full stop that ends the
+/// server's words; the files of the tables not written
 /// are as they were. A destination that is a link (here to a file outside the folder) is replaced
 /// by the export's own file when its table is written, and left as it was when it is not: the
 /// linked file is never read or written, and no other name appears in the folder.
@@ -1032,6 +1033,7 @@ fn the_third_of_five_tables_fails() {
         for table in tables {
             assert!(said.contains(&format!("{schema}.{table}.csv")), "{name}: the message names {table}: {said}");
         }
+        assert!(said.contains(". Written: ") && !said.contains(") Written: "), "{name}: no full stop before Written: {said}");
         assert!(std::fs::symlink_metadata(file(&a)).unwrap().file_type().is_file(), "{name}: the link is replaced");
         assert_eq!(std::fs::read_to_string(file(&a)).unwrap(), "id\n1\n2\n3\n", "{name}");
         assert_eq!(std::fs::read_to_string(file(&b)).unwrap(), "id\n", "{name}");

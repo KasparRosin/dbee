@@ -14,7 +14,9 @@
 //!
 //! An export's job that ends says how in a notice ([`ended`]): `Exported 48,210 rows
 //! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
-//! No file was written.`, until closed; a cancel nothing. A database import's says what it
+//! No file was written.`, until closed, or with the files of several tables written before it,
+//! the engine's words that name them; a cancel nothing, unless it came after such files: then
+//! the engine's sentence that names them, with OPEN FOLDER. A database import's says what it
 //! imported, or why it failed and what was not changed.
 
 use dbee_engine::cmd::query::NO_RESULT;
@@ -239,7 +241,7 @@ const EXPORTS: &[&str] = &["table.export", "query.export", "schema.exportTables"
 
 /// The notice for the end of `command`'s job, run with `params`, with `result`, when the command
 /// is an export (`database` names the database a database export wrote): `Some(None)` says
-/// nothing (a cancel), `None` is not an export's.
+/// nothing (a cancel that wrote no file), `None` is not an export's.
 pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineError>, database: &str, last: Option<&Json>) -> Option<Option<Notice>> {
     if command == "database.import" {
         return Some(import_ended(params, result, database));
@@ -283,7 +285,15 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             let text = Words::from(format!("Exported {count} to ")).name(name).plain(".");
             Some(warned(Notice::new(Kind::Success, text).action("Open folder", "ui.showInFolder", json!({ "path": path })), done))
         }
-        Err(e) if e.code() == "cancelled" => None,
+        // A cancel says nothing, unless several tables' files were written before it: then the
+        // engine's sentence, which names them, with OPEN FOLDER on their folder.
+        Err(e) if e.code() == "cancelled" => e.data()["written"].get(0).map(|first| {
+            let notice = Notice::new(Kind::Success, e.to_string());
+            match first["path"].as_str().and_then(|p| std::path::Path::new(p).parent()).and_then(std::path::Path::to_str) {
+                Some(folder) => notice.action("Open folder", "ui.showInFolder", json!({ "path": folder })),
+                None => notice,
+            }
+        }),
         // A cut result's re-run that failed (the engine marks it `rerun`), or a server error of
         // an export of all rows: the rows the tab shows are still there, and EXPORT ROWS SHOWN
         // writes them to the same file.
@@ -309,10 +319,12 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             // The engine writes a path in the home folder as `~/…` itself.
             let why = crate::app::reason(e);
             let why = why.trim().trim_end_matches('.');
-            let text = format!("The export failed: {}. No file was written.", lower_first(why));
+            let data = e.data();
+            // Several tables: the engine's words name the files written before the failure.
+            let none = if data["written"].as_array().is_some_and(|w| !w.is_empty()) { "" } else { NONE_WRITTEN };
+            let text = format!("The export failed: {}.{none}", lower_first(why));
             let notice = Notice::new(Kind::Error, text.as_str()).stays();
             // DETAILS only when the server said more than the first line: its detail and hint.
-            let data = e.data();
             let more: Vec<String> = [("DETAIL", "detail"), ("HINT", "hint")]
                 .iter()
                 .filter_map(|(head, key)| data[*key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("{head}: {s}")))
@@ -449,7 +461,7 @@ fn rerun_refused(e: &EngineError) -> Option<Words> {
 /// How the words of a re-run that failed begin.
 const RERUN_FAILED: &str = "The query could not run again: ";
 
-/// What every failed export's line ends with.
+/// What a failed export's line ends with, unless the engine names files it wrote.
 const NONE_WRITTEN: &str = " No file was written.";
 /// The action on a failed re-run's notice: the same export, of the rows the tab shows.
 const EXPORT_SHOWN: &str = "Export rows shown";
@@ -861,6 +873,41 @@ mod tests {
         let a = n.action.unwrap_or_else(|| panic!("DETAILS"));
         assert_eq!((a.label.as_str(), &a.params["output"]), ("Details", &json!("permission denied for table orders\nHINT: Ask the table's owner.")));
         assert!(failed(json!({ "message": "permission denied for table orders" })).action.is_none(), "nothing more to show");
+    }
+
+    /// What an export of the table `s.a` and the view `s.v` posts when it ends with the error
+    /// `code` after `s.a.csv` was written, the error as the engine makes it: `message` its words
+    /// before those that name the files, ended with a full stop when they lack one.
+    fn several_ended(code: &'static str, message: &str) -> Option<Option<Notice>> {
+        let data = json!({ "written": [{ "table": "a", "path": "/h/out/s.a.csv", "rows": 3 }],
+                           "notWritten": [{ "table": "v", "path": "/h/out/s.v.csv" }] });
+        let stop = if message.ends_with('.') { "" } else { "." };
+        let e = EngineError::Db { code, message: format!("{message}{stop} Written: s.a.csv. Not written: s.v.csv."), data };
+        ended("schema.exportTables", &json!({ "schema": "s", "tables": ["a", "v"], "folder": "/h/out" }), &Err(e), "", None)
+    }
+
+    /// An export of several tables that failed after it wrote files says the engine's words,
+    /// which name the files written and not written, and never that no file was written; it
+    /// stays until closed.
+    #[test]
+    fn a_failed_export_of_several_tables_names_the_files_it_wrote() {
+        let server = "more than one row returned by a subquery used as an expression (SQLSTATE 21000)";
+        let n = several_ended("server", server).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), format!("The export failed: {server}. Written: s.a.csv. Not written: s.v.csv."));
+        assert!(n.stays, "a failure stays until closed");
+    }
+
+    /// A cancel of an export of several tables after it wrote files says so in the engine's
+    /// sentence, as a result, with OPEN FOLDER on their folder; a cancel that wrote nothing says
+    /// nothing.
+    #[test]
+    fn a_cancel_after_files_were_written_names_them() {
+        let n = several_ended("cancelled", "Cancelled.").flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!((n.kind, n.text.to_string().as_str()), (Kind::Success, "Cancelled. Written: s.a.csv. Not written: s.v.csv."));
+        let a = n.action.unwrap_or_else(|| panic!("OPEN FOLDER"));
+        assert_eq!((a.label.as_str(), a.command, &a.params), ("Open folder", "ui.showInFolder", &json!({ "path": "/h/out" })));
+        let none = EngineError::Db { code: "cancelled", message: "Cancelled; nothing was written or changed.".into(), data: json!({}) };
+        assert!(matches!(ended("schema.exportTables", &json!({}), &Err(none), "", None), Some(None)), "a cancel that wrote nothing says nothing");
     }
 
     /// A cut result's re-run that failed offers the rows the tab shows: the write the read-only
