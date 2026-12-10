@@ -670,6 +670,7 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | Entry 95: a new table on MySQL or MariaDB whose `CREATE TABLE` answer was lost may stay, empty, and the failure names no `leftTable`. |
 | 2026-12-10 | minor | Entry 94: the MariaDB `--ssl-fp` refusal applies wherever dbee would give the tool the certificate its connection accepted; the tools run in the `.deb`, `.rpm`, AppImage and `.tar.gz` builds. Entry 95: a killed export or SQLite import leaves its part file; a file that appeared at a later table's destination is never replaced; so is one that appeared at the destination of one table or a query result while it ran, which fails with the overwrite question's words. |
 | 2026-12-10 | minor | Entry 95: a part file an export could not remove (a folder that became read-only) stays and nothing names it; its name is `.dbee-<process id>-<n>.dbee-part`. |
 | 2026-12-08 | minor | Entry 95: a cancelled import whose new database could not be dropped is said in the window, so its line goes; a failed import into a new SQLite file whose part file could not be removed is not named, and the notice says nothing of what is left; a quit that stops an import whose new database then cannot be dropped closes without saying so. |
