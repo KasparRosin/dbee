@@ -204,7 +204,7 @@ impl TlsRefusal {
             }
             TlsRefusal::NoFingerprint => "Connect again, then export.",
             TlsRefusal::FingerprintNeedsNewerTool => {
-                "Install newer MariaDB client tools; or, for a connection without SSH, set SSL mode to verify-full with a CA file; or set SSL mode to require, which checks no certificate."
+                "Install newer MariaDB client tools; or, for a connection without SSH, set SSL mode to verify-full with a CA file; or set SSL mode to require and clear the CA file, which checks no certificate."
             }
         }
     }
@@ -535,7 +535,10 @@ mod tests {
         assert_eq!(why, "This mariadb cannot be told which certificate to accept: it has no --ssl-fp.");
         let what = TlsRefusal::FingerprintNeedsNewerTool.what_to_do();
         assert!(
-            what.starts_with("Install newer MariaDB client tools;") && what.contains("verify-full with a CA file") && what.contains("require"),
+            what.starts_with("Install newer MariaDB client tools;")
+                && what.contains("verify-full with a CA file")
+                && what.contains("require")
+                && what.contains("clear the CA file"),
             "{what}"
         );
         assert!(!format!("{why} {what}").chars().any(|c| c.is_ascii_digit()), "no version is named: {why} {what}");

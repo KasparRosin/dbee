@@ -60,7 +60,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 /// - With `force`, a file it replaces keeps its permissions: the part file takes them when made.
 ///   A new file gets the process's default.
 /// - Dropped without `finish`, on an error, a cancel or a panic that unwinds, it deletes its file.
-///   Only a crash leaves it, under that name.
+///   Only a crash, or a removal the system refuses, leaves it, under that name.
 #[derive(Debug)]
 pub struct PartFile {
     dest: PathBuf,

@@ -633,16 +633,9 @@ async fn export_several(
             if stop.is_set() {
                 return Err(cancelled());
             }
-            // A file there now that was not at the start is another table's of this export on a
-            // folder that ignores case or Unicode normalisation (or a file someone made
-            // meanwhile): never replaced.
             let dest = part.destination().to_owned();
             if !there.contains(&t.path) && std::fs::symlink_metadata(&dest).is_ok() {
-                let why = format!(
-                    "another table of this export has the same file name here (`{}`): this folder does not tell their names apart",
-                    t.table.name
-                );
-                return Err(file_failed(&dest, why));
+                return Err(same_file_name(&dest, &t.table.name));
             }
             finish(part).await?;
             rows = rows.saturating_add(w.rows);
@@ -661,10 +654,27 @@ async fn export_several(
             Ok(json!({ "folder": folder, "files": files, "rows": rows, "bytes": bytes, "warnings": warnings }))
         }
         Err(e) => {
-            let done = files.len();
-            Err(with_written(e, files, tables.get(done..).unwrap_or_default()))
+            let rest = tables.get(files.len()..).unwrap_or_default();
+            // The job cannot ask: a file found at a table's place as its part file is made or
+            // moved there (`overwriteFile`) is said as the check above says it.
+            let e = match (e, rest.first()) {
+                (EngineError::Needs { .. }, Some(t)) => same_file_name(&t.path, &t.table.name),
+                (e, _) => e,
+            };
+            Err(with_written(e, files, rest))
         }
     }
+}
+
+/// A file at `path`, table `table`'s place, that was not there when the export started: another
+/// table's of this export on a folder that ignores case or Unicode normalisation (or a file
+/// someone made meanwhile). It is never replaced.
+fn same_file_name(path: &Path, table: &str) -> EngineError {
+    let why = format!(
+        "a file appeared there after the export started (another table of this export whose file name this folder does not tell \
+         apart from `{table}`'s, or a file made meanwhile): it was not replaced"
+    );
+    file_failed(path, why)
 }
 
 /// Opens the transaction every table of a several-table export is read in, so that the files show
@@ -709,7 +719,7 @@ fn with_written(e: EngineError, written: Vec<Json>, not_written: &[OneTable]) ->
     };
     let written_paths: Vec<&Path> = written.iter().filter_map(|f| f["path"].as_str()).map(Path::new).collect();
     // A stop's own words say nothing was written.
-    let mut message = if code == "cancelled" { "Cancelled.".to_owned() } else { message };
+    let mut message = if code == "cancelled" { "Cancelled.".to_owned() } else { message.trim_end().to_owned() };
     let stop = if message.ends_with('.') { "" } else { "." };
     message.push_str(&format!("{stop} Written: {}.", named(written_paths)));
     if !not_written.is_empty() {

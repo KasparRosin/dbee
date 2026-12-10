@@ -981,10 +981,10 @@ fn an_asking_export_changes_nothing_on_disk() {
 
 /// The third of five tables fails: the two files written before it are there, whole, and the
 /// error says which files were written and which were not, after a full stop that ends the
-/// server's words; the files of the tables not written
-/// are as they were. A destination that is a link (here to a file outside the folder) is replaced
-/// by the export's own file when its table is written, and left as it was when it is not: the
-/// linked file is never read or written, and no other name appears in the folder.
+/// server's words; the files of the tables not written are as they were. A destination that is a
+/// link (here to a file outside the folder) is replaced by the export's own file when its table
+/// is written, and left as it was when it is not: the linked file is never read or written, and
+/// no other name appears in the folder.
 #[cfg(unix)]
 #[test]
 fn the_third_of_five_tables_fails() {
@@ -1078,6 +1078,44 @@ fn export_tables_progress_and_cancel() {
     assert_eq!(std::fs::read_to_string(&first).unwrap(), "id\n1\n2\n");
     drop(hold);
     until_statement_gone(&t, &view);
+}
+
+/// A file made at a later table's place while the export runs (by someone else, or as another
+/// table's of this export on a folder that ignores case) is never replaced, and the job does not
+/// ask: the export ends with the file error that says a file appeared there, naming the files
+/// written and the one not, and the file stays as it was.
+#[test]
+fn a_file_made_at_a_later_tables_place_ends_the_export_with_a_file_error() {
+    dbee_testkit::require_testdb!();
+    let t = mysql80();
+    let (_view_guard, view, key) = held_view(&t);
+    let (a, c) = (unique("export_a"), unique("export_c"));
+    let _a = scratch_table(&t, &a, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    let _c = scratch_table(&t, &c, "CREATE TABLE {t} (id INT PRIMARY KEY)");
+    q(&t, &format!("INSERT INTO scratch.{a} VALUES (1), (2)"));
+    let mut s = connected(&t);
+    let folder = Folder::new();
+    let file = |table: &str| folder.0.join(format!("scratch.{table}.csv"));
+    let hold = t.hold_lock(&key).unwrap();
+    let job = started(s.execute("schema.exportTables", json!({ "schema": "scratch", "tables": [a, view, c], "folder": folder.0 })));
+    // The first table's file done, the view held: then a file at the third table's place.
+    let p = transfer_until(&mut s, "5,002 rows written", |t| t["rows"] == HELD_ROWS + 2);
+    assert_eq!(p["itemsDone"], json!(1), "{p}");
+    std::fs::write(file(&c), "not the export's\n").unwrap();
+    drop(hold);
+    let e = s.wait(job, T).unwrap_err();
+    assert_eq!((e.code(), &e.data()["path"]), ("file", &json!(file(&c))), "{e}");
+    let written = json!([{ "table": a, "path": file(&a), "rows": 2 }, { "table": view, "path": file(&view), "rows": ALL_ROWS }]);
+    assert_eq!(e.data()["written"], written, "{}", e.data());
+    assert_eq!(e.data()["notWritten"], json!([{ "table": c, "path": file(&c) }]), "{}", e.data());
+    let said = e.to_string();
+    let end = format!(
+        ": a file appeared there after the export started (another table of this export whose file name this folder does not tell \
+         apart from `{c}`'s, or a file made meanwhile): it was not replaced. Written: scratch.{a}.csv, scratch.{view}.csv. \
+         Not written: scratch.{c}.csv."
+    );
+    assert!(said.starts_with("dbee can't write ") && said.ends_with(&end), "{said}");
+    assert_eq!(std::fs::read_to_string(file(&c)).unwrap(), "not the export's\n", "the file made meanwhile stays as it was");
 }
 
 /// Exports a parent table, a view that waits, and a child table of `t` together, and writes a

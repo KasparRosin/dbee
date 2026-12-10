@@ -309,9 +309,11 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             });
             Some(Notice::new(Kind::Error, text).stays().action(EXPORT_SHOWN, "query.export", shown))
         }
-        // A job that failed inside dbee: said plainly, its own words behind DETAILS.
+        // A job that failed inside dbee: said plainly, its own words behind DETAILS. Several
+        // tables may have written files before it, which its error does not list.
         Err(e) if e.code() == "internal" => {
-            let text = format!("The export stopped on an error inside dbee.{NONE_WRITTEN}");
+            let none = if command == "schema.exportTables" { "" } else { NONE_WRITTEN };
+            let text = format!("The export stopped on an error inside dbee.{none}");
             let params = json!({ "title": "The export failed", "text": text, "output": e.to_string() });
             Some(Notice::new(Kind::Error, text.as_str()).stays().action("Details", crate::output_dialog::SHOW_OUTPUT, params))
         }
@@ -876,13 +878,11 @@ mod tests {
     }
 
     /// What an export of the table `s.a` and the view `s.v` posts when it ends with the error
-    /// `code` after `s.a.csv` was written, the error as the engine makes it: `message` its words
-    /// before those that name the files, ended with a full stop when they lack one.
+    /// `code` after `s.a.csv` was written, with the data the engine gives it and its `message`.
     fn several_ended(code: &'static str, message: &str) -> Option<Option<Notice>> {
         let data = json!({ "written": [{ "table": "a", "path": "/h/out/s.a.csv", "rows": 3 }],
                            "notWritten": [{ "table": "v", "path": "/h/out/s.v.csv" }] });
-        let stop = if message.ends_with('.') { "" } else { "." };
-        let e = EngineError::Db { code, message: format!("{message}{stop} Written: s.a.csv. Not written: s.v.csv."), data };
+        let e = EngineError::Db { code, message: message.into(), data };
         ended("schema.exportTables", &json!({ "schema": "s", "tables": ["a", "v"], "folder": "/h/out" }), &Err(e), "", None)
     }
 
@@ -891,9 +891,9 @@ mod tests {
     /// stays until closed.
     #[test]
     fn a_failed_export_of_several_tables_names_the_files_it_wrote() {
-        let server = "more than one row returned by a subquery used as an expression (SQLSTATE 21000)";
-        let n = several_ended("server", server).flatten().unwrap_or_else(|| panic!("a notice"));
-        assert_eq!(n.text.to_string(), format!("The export failed: {server}. Written: s.a.csv. Not written: s.v.csv."));
+        let said = "more than one row returned by a subquery used as an expression (SQLSTATE 21000). Written: s.a.csv. Not written: s.v.csv.";
+        let n = several_ended("server", said).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), format!("The export failed: {said}"));
         assert!(n.stays, "a failure stays until closed");
     }
 
@@ -902,12 +902,25 @@ mod tests {
     /// nothing.
     #[test]
     fn a_cancel_after_files_were_written_names_them() {
-        let n = several_ended("cancelled", "Cancelled.").flatten().unwrap_or_else(|| panic!("a notice"));
-        assert_eq!((n.kind, n.text.to_string().as_str()), (Kind::Success, "Cancelled. Written: s.a.csv. Not written: s.v.csv."));
+        let said = "Cancelled. Written: s.a.csv. Not written: s.v.csv.";
+        let n = several_ended("cancelled", said).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!((n.kind, n.text.to_string().as_str()), (Kind::Success, said), "the engine's sentence as it is");
         let a = n.action.unwrap_or_else(|| panic!("OPEN FOLDER"));
         assert_eq!((a.label.as_str(), a.command, &a.params), ("Open folder", "ui.showInFolder", &json!({ "path": "/h/out" })));
         let none = EngineError::Db { code: "cancelled", message: "Cancelled; nothing was written or changed.".into(), data: json!({}) };
         assert!(matches!(ended("schema.exportTables", &json!({}), &Err(none), "", None), Some(None)), "a cancel that wrote nothing says nothing");
+    }
+
+    /// An export of several tables whose job panicked may have written files before it, which the
+    /// error does not list: its notice does not say that no file was written; one table's does.
+    #[test]
+    fn a_panicked_export_of_several_tables_does_not_say_no_file_was_written() {
+        let said = |command: &str| {
+            let e = EngineError::Internal { id: command.into(), msg: "index out of bounds".into() };
+            ended(command, &json!({}), &Err(e), "", None).flatten().map(|n| n.text.to_string()).unwrap_or_else(|| panic!("a notice"))
+        };
+        assert_eq!(said("schema.exportTables"), "The export stopped on an error inside dbee.");
+        assert_eq!(said("table.export"), "The export stopped on an error inside dbee. No file was written.");
     }
 
     /// A cut result's re-run that failed offers the rows the tab shows: the write the read-only
