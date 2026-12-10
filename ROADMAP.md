@@ -1,6 +1,6 @@
 # dbee roadmap
 
-**Stage: alpha** · next: beta. The alpha gate's six rows work end to end (`apps/dbee/tests/m1_day.rs`, `m2_day.rs`, `m4_day.rs`). dbee is released: the workspace version is 0.3.4, and `.github/workflows/release.yml` builds installers for macOS, Windows, Linux and FreeBSD and drafts the GitHub Release ([releasing.md](docs/releasing.md)).
+**Stage: alpha** · next: beta. The alpha gate's six rows work end to end (`apps/dbee/tests/m1_day.rs`, `m2_day.rs`, `m4_day.rs`). dbee is released, and `.github/workflows/release.yml` builds installers for macOS, Windows, Linux and FreeBSD and drafts the GitHub Release ([releasing.md](docs/releasing.md)).
 
 > **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-10 · **Change:** major (the tests measured again; the commands counted again; the stage is alpha, next beta, set by the maintainer; the overall parity and every dimension unchanged) · **Target:** Beekeeper Studio 5.5.7
 
@@ -13,7 +13,7 @@ Why alpha: all six alpha gate rows work end to end, measured in the real window 
 | Overall parity with Beekeeper Studio | ~30 % | estimated (weighted dimensions, [target-app-parity](docs/target-app-parity.md)) |
 | Alpha gate rows that pass | 6 of 6, on all four engines | measured (`m1_day`, `m2_day`, `m4_day` and the test suites, [roadmap](docs/roadmap.md)) |
 | Commands registered | 84: 73 engine, 11 UI-only | measured (the command tables counted again on 2026-12-08) |
-| Tests | 2,869 `#[test]` attributes in 192,245 lines of Rust in 337 files; the test harness lists 3,205 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-12-10) |
+| Tests | 2,870 `#[test]` attributes in 192,321 lines of Rust in 337 files; the test harness lists 3,206 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-12-10) |
 
 ## By dimension
 
@@ -81,7 +81,7 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-10 | minor | Tests measured again with `cargo xtask stats --exact`: 2,869 `#[test]` attributes in 192,245 lines of Rust in 337 files, 3,205 tests listed by the harness. Parity numbers unchanged; the commands were not counted again. |
+| 2026-12-10 | minor | Tests measured again with `cargo xtask stats --exact`: 2,870 `#[test]` attributes in 192,321 lines of Rust in 337 files, 3,206 tests listed by the harness. Parity numbers unchanged; the commands were not counted again. |
 | 2026-12-08 | minor | Commands counted again from the command tables: 84 (73 engine, 11 UI-only). Tests measured again with `cargo xtask stats --exact`: 2,858 `#[test]` attributes in 191,888 lines of Rust in 337 files, 3,194 tests listed by the harness. Parity numbers unchanged. |
 | 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer: dbee is released (0.3.4 in the workspace) and the alpha gate's six rows work end to end. The stage no longer waits for a day of real use. The overall parity and every dimension are unchanged. |
 | 2026-12-07 | minor | Progress log and upcoming list: M4 built. File formats dimension ~40 % (estimated; the count of grades in file-format-parity is 10 of 18, 56 %) from 0 %; Import/export breadth not regraded; overall parity ~30 % kept (31.6 % with the dimension); alpha gate 6 of 6. The commands and tests counts were not counted again, so they do not include M4. |
