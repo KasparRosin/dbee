@@ -1080,10 +1080,10 @@ fn export_tables_progress_and_cancel() {
     until_statement_gone(&t, &view);
 }
 
-/// A file made at a later table's place while the export runs (as another table's of this
-/// export is on a folder that does not tell their names apart) is never replaced, and the job
-/// does not ask: the export ends with the file error that says so, naming the files written and
-/// the one not, and the file stays as it was.
+/// A file made at a later table's place while the export runs (by someone else, or as another
+/// table's of this export on a folder that ignores case) is never replaced, and the job does not
+/// ask: the export ends with the file error that says a file appeared there, naming the files
+/// written and the one not, and the file stays as it was.
 #[test]
 fn a_file_made_at_a_later_tables_place_ends_the_export_with_a_file_error() {
     dbee_testkit::require_testdb!();
@@ -1110,8 +1110,9 @@ fn a_file_made_at_a_later_tables_place_ends_the_export_with_a_file_error() {
     assert_eq!(e.data()["notWritten"], json!([{ "table": c, "path": file(&c) }]), "{}", e.data());
     let said = e.to_string();
     let end = format!(
-        ": another table of this export has the same file name here (`{c}`): this folder does not tell their names apart. \
-         Written: scratch.{a}.csv, scratch.{view}.csv. Not written: scratch.{c}.csv."
+        ": a file appeared there after the export started (another table of this export whose file name this folder does not tell \
+         apart from `{c}`'s, or a file made meanwhile): it was not replaced. Written: scratch.{a}.csv, scratch.{view}.csv. \
+         Not written: scratch.{c}.csv."
     );
     assert!(said.starts_with("dbee can't write ") && said.ends_with(&end), "{said}");
     assert_eq!(std::fs::read_to_string(file(&c)).unwrap(), "not the export's\n", "the file made meanwhile stays as it was");

@@ -670,7 +670,10 @@ async fn export_several(
 /// table's of this export on a folder that ignores case or Unicode normalisation (or a file
 /// someone made meanwhile). It is never replaced.
 fn same_file_name(path: &Path, table: &str) -> EngineError {
-    let why = format!("another table of this export has the same file name here (`{table}`): this folder does not tell their names apart");
+    let why = format!(
+        "a file appeared there after the export started (another table of this export whose file name this folder does not tell \
+         apart from `{table}`'s, or a file made meanwhile): it was not replaced"
+    );
     file_failed(path, why)
 }
 
