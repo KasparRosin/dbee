@@ -14,7 +14,8 @@
 //!
 //! An export's job that ends says how in a notice ([`ended`]): `Exported 48,210 rows
 //! to orders.csv` with OPEN FOLDER (`ui.showInFolder`), for 8 s; a failure `The export failed: …
-//! No file was written.`, until closed; a cancel nothing. A database import's says what it
+//! No file was written.`, until closed, or with the files of several tables written before it,
+//! the engine's words that name them; a cancel nothing. A database import's says what it
 //! imported, or why it failed and what was not changed.
 
 use dbee_engine::cmd::query::NO_RESULT;
@@ -309,10 +310,12 @@ pub(crate) fn ended(command: &str, params: &Json, result: &Result<Json, EngineEr
             // The engine writes a path in the home folder as `~/…` itself.
             let why = crate::app::reason(e);
             let why = why.trim().trim_end_matches('.');
-            let text = format!("The export failed: {}. No file was written.", lower_first(why));
+            let data = e.data();
+            // Several tables: the engine's words name the files written before the failure.
+            let none = if data["written"].as_array().is_some_and(|w| !w.is_empty()) { "" } else { NONE_WRITTEN };
+            let text = format!("The export failed: {}.{none}", lower_first(why));
             let notice = Notice::new(Kind::Error, text.as_str()).stays();
             // DETAILS only when the server said more than the first line: its detail and hint.
-            let data = e.data();
             let more: Vec<String> = [("DETAIL", "detail"), ("HINT", "hint")]
                 .iter()
                 .filter_map(|(head, key)| data[*key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("{head}: {s}")))
@@ -449,7 +452,7 @@ fn rerun_refused(e: &EngineError) -> Option<Words> {
 /// How the words of a re-run that failed begin.
 const RERUN_FAILED: &str = "The query could not run again: ";
 
-/// What every failed export's line ends with.
+/// What a failed export's line ends with, unless the engine names files it wrote.
 const NONE_WRITTEN: &str = " No file was written.";
 /// The action on a failed re-run's notice: the same export, of the rows the tab shows.
 const EXPORT_SHOWN: &str = "Export rows shown";
