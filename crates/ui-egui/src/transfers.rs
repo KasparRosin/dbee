@@ -878,13 +878,11 @@ mod tests {
     }
 
     /// What an export of the table `s.a` and the view `s.v` posts when it ends with the error
-    /// `code` after `s.a.csv` was written, the error as the engine makes it: `message` its words
-    /// before those that name the files, ended with a full stop when they lack one.
+    /// `code` after `s.a.csv` was written, with the data the engine gives it and its `message`.
     fn several_ended(code: &'static str, message: &str) -> Option<Option<Notice>> {
         let data = json!({ "written": [{ "table": "a", "path": "/h/out/s.a.csv", "rows": 3 }],
                            "notWritten": [{ "table": "v", "path": "/h/out/s.v.csv" }] });
-        let stop = if message.ends_with('.') { "" } else { "." };
-        let e = EngineError::Db { code, message: format!("{message}{stop} Written: s.a.csv. Not written: s.v.csv."), data };
+        let e = EngineError::Db { code, message: message.into(), data };
         ended("schema.exportTables", &json!({ "schema": "s", "tables": ["a", "v"], "folder": "/h/out" }), &Err(e), "", None)
     }
 
@@ -893,9 +891,9 @@ mod tests {
     /// stays until closed.
     #[test]
     fn a_failed_export_of_several_tables_names_the_files_it_wrote() {
-        let server = "more than one row returned by a subquery used as an expression (SQLSTATE 21000)";
-        let n = several_ended("server", server).flatten().unwrap_or_else(|| panic!("a notice"));
-        assert_eq!(n.text.to_string(), format!("The export failed: {server}. Written: s.a.csv. Not written: s.v.csv."));
+        let said = "more than one row returned by a subquery used as an expression (SQLSTATE 21000). Written: s.a.csv. Not written: s.v.csv.";
+        let n = several_ended("server", said).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!(n.text.to_string(), format!("The export failed: {said}"));
         assert!(n.stays, "a failure stays until closed");
     }
 
@@ -904,8 +902,9 @@ mod tests {
     /// nothing.
     #[test]
     fn a_cancel_after_files_were_written_names_them() {
-        let n = several_ended("cancelled", "Cancelled.").flatten().unwrap_or_else(|| panic!("a notice"));
-        assert_eq!((n.kind, n.text.to_string().as_str()), (Kind::Success, "Cancelled. Written: s.a.csv. Not written: s.v.csv."));
+        let said = "Cancelled. Written: s.a.csv. Not written: s.v.csv.";
+        let n = several_ended("cancelled", said).flatten().unwrap_or_else(|| panic!("a notice"));
+        assert_eq!((n.kind, n.text.to_string().as_str()), (Kind::Success, said), "the engine's sentence as it is");
         let a = n.action.unwrap_or_else(|| panic!("OPEN FOLDER"));
         assert_eq!((a.label.as_str(), a.command, &a.params), ("Open folder", "ui.showInFolder", &json!({ "path": "/h/out" })));
         let none = EngineError::Db { code: "cancelled", message: "Cancelled; nothing was written or changed.".into(), data: json!({}) };
