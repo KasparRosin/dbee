@@ -50,9 +50,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use dbee_config::{MemoryStore, SecretStore, keyring_store};
-use dbee_engine::update::FIRST_CHECK_DELAY;
 use dbee_engine::{Session, SessionOptions, Updates};
 use dbee_ssh::SshEnv;
 use dbee_ui_egui::{Clipboard, DbeeApp};
@@ -60,6 +60,10 @@ use dbee_update::{HttpFetch, InstallKind, MANIFEST_URL_ENV, PRETEND_VERSION_ENV,
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_ID: &str = "dev.rosin.dbee";
+
+/// How long after the start the first automatic update check runs: long enough for the window to
+/// open first.
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 
 fn config_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {

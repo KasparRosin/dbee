@@ -5,10 +5,9 @@
 //! the network comes in through [`Updates`] ([`crate::SessionOptions::updates`]): with none, a
 //! session never checks, which is how tests, isolated runs and development builds run.
 //!
-//! The automatic check runs [`Updates::first_check`] after every start ([`FIRST_CHECK_DELAY`] in
-//! the app), then [`RECHECK`] after each automatic check while the session lasts. No answer is
-//! kept between runs: a session starts with no offer, and the button shows once its first check
-//! has answered.
+//! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
+//! automatic check while the session lasts. A session starts with no offer: the button shows once
+//! its first check has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
@@ -29,13 +28,9 @@ pub(crate) const CHECK: &str = "app.checkForUpdates";
 /// The command the update button runs, and the label of an install's job.
 pub(crate) const UPDATE: &str = "app.update";
 
-/// How long after the start the app's first automatic check runs: long enough for the window to
-/// open first.
-pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
-
 /// How long after an automatic check the next one runs while the session lasts: an hour, so a
 /// copy left open learns of a release within the hour it is published.
-pub const RECHECK: Duration = Duration::from_secs(60 * 60);
+const RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// The progress cell's value while an install has no percent to show.
 const NO_PERCENT: u16 = u16::MAX;
@@ -57,8 +52,7 @@ pub struct Updates {
     /// Whether the session checks by itself, while the settings leave the check on. Off, only
     /// `app.checkForUpdates` checks.
     pub automatic: bool,
-    /// How long after the start the first automatic check runs ([`FIRST_CHECK_DELAY`] in the
-    /// app); the next ones follow [`RECHECK`] apart.
+    /// How long after the start the first automatic check runs.
     pub first_check: Duration,
 }
 
@@ -121,8 +115,8 @@ pub(crate) fn action_json(action: &Action) -> Json {
     }
 }
 
-/// The session's update checker: the options, the settings' switch and the clock of the
-/// automatic check.
+/// The session's update checker: the options, the clock of the automatic check and the install's
+/// progress.
 pub(crate) struct Updater {
     pub(crate) options: Updates,
     /// When the next automatic check runs.
