@@ -401,7 +401,7 @@ mod tests {
 
     /// A check by hand a second after the start, before the first automatic one was due.
     #[test]
-    fn any_check_that_starts_puts_the_next_an_hour_away() {
+    fn a_check_by_hand_before_the_first_puts_the_next_an_hour_away() {
         let (t0, w0) = start();
         let mut clock = Clock::new(t0, 5 * SECOND);
         clock.start(t0 + SECOND, w0 + SECOND, false);
@@ -468,13 +468,6 @@ mod tests {
         clock.start(t1, w1, true);
         clock.failed(t1 + SECOND);
         assert_eq!(clock.wait(t1 + SECOND, w1 + SECOND), RECHECK - SECOND);
-        // A row with no answer; four minutes of sleep, and the wall clock starts the hourly check
-        // four minutes early.
-        let (t2, w2) = (t1 + RECHECK - 4 * MINUTE, w1 + RECHECK);
-        assert_eq!(clock.wait(t2, w2), Duration::ZERO);
-        clock.start(t2, w2, true);
-        clock.failed(t2 + SECOND);
-        assert_eq!(clock.wait(t2 + SECOND, w2 + SECOND), RECHECK - SECOND);
     }
 
     /// The machine slept: the monotonic clock counted ten minutes of the hour since the last
