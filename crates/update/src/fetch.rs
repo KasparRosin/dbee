@@ -113,9 +113,11 @@ pub trait Fetch: Send + Sync {
     fn manifest(&self) -> Result<Vec<u8>, UpdateError>;
 }
 
-/// The real fetch: one GET with rustls, ring and the system's certificate verifier.
+/// The real fetch: one GET with rustls, ring and the system's certificate verifier. Each check
+/// makes its own agent from `config`: an agent keeps the TLS sessions it made for resuming them,
+/// and a resumed session would let the server tie one run's checks together.
 pub struct HttpFetch {
-    agent: ureq::Agent,
+    config: ureq::config::Config,
     url: String,
 }
 
@@ -147,14 +149,14 @@ impl HttpFetch {
             // The test server is reached directly and followed nowhere.
             Source::Loopback(_) => config.https_only(false).max_redirects(0).proxy(None),
         };
-        HttpFetch { agent: config.build().new_agent(), url: source.manifest_url() }
+        HttpFetch { config: config.build(), url: source.manifest_url() }
     }
 }
 
 impl Fetch for HttpFetch {
     fn manifest(&self) -> Result<Vec<u8>, UpdateError> {
         let limit = u64::try_from(MAX_MANIFEST).unwrap_or(u64::MAX);
-        let read = self.agent.get(&self.url).call().and_then(|mut answer| {
+        let read = self.config.new_agent().get(&self.url).call().and_then(|mut answer| {
             // A redirect that was not followed, or any other answer that is not the file.
             if answer.status() != ureq::http::StatusCode::OK {
                 return Err(ureq::Error::StatusCode(answer.status().as_u16()));
@@ -363,10 +365,10 @@ mod tests {
     fn the_real_source_is_https_only() {
         let fetch = HttpFetch::new(&Source::GitHub(Repo::default()), "0.3.0");
         assert!(fetch.url.starts_with("https://github.com/"));
-        assert!(fetch.agent.config().https_only());
-        assert_eq!(fetch.agent.config().max_redirects(), MAX_REDIRECTS);
+        assert!(fetch.config.https_only());
+        assert_eq!(fetch.config.max_redirects(), MAX_REDIRECTS);
         let (source, _server) = serve_once(Vec::new());
-        let plain = HttpFetch { agent: fetch.agent, url: source.manifest_url() };
+        let plain = HttpFetch { config: fetch.config, url: source.manifest_url() };
         assert_eq!(plain.manifest(), Err(UpdateError::Fetch("the answer led away from HTTPS".into())));
     }
 }
