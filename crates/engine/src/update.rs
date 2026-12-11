@@ -14,6 +14,7 @@
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
 //! app), so every offer's action opens the release's page and the state stops at `available`.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -138,10 +139,28 @@ fn after(wait: Duration) -> Instant {
 
 impl Updater {
     /// The checker of a session that starts now: its first automatic check is
-    /// [`Updates::first_check`] away.
-    pub(crate) fn start(options: Updates) -> Updater {
+    /// [`Updates::first_check`] away. The answer older versions kept in the settings folder
+    /// `config_dir` is removed ([`remove_old_answer`]).
+    pub(crate) fn start(options: Updates, config_dir: Option<&Path>) -> Updater {
+        if let Some(dir) = config_dir {
+            remove_old_answer(dir);
+        }
         let due = after(options.first_check);
         Updater { options, due, progress: Arc::new(AtomicU16::new(NO_PERCENT)) }
+    }
+}
+
+/// The file in the settings folder where versions before every start checked kept the last
+/// check's answer.
+const OLD_ANSWER: &str = "update-check.json";
+
+/// Removes [`OLD_ANSWER`] from the settings folder `dir`, as nothing reads it any more. Quietly:
+/// a file that is not there, or one that cannot be removed, changes nothing for the check.
+fn remove_old_answer(dir: &Path) {
+    if let Err(e) = std::fs::remove_file(dir.join(OLD_ANSWER))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("update check: the answer an older version kept was not removed ({})", e.kind());
     }
 }
 
@@ -303,5 +322,30 @@ impl Session {
                 Err(EngineError::Update(reason))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the old answer goes; a folder or a file that is not there, and a file that cannot be
+    /// removed, are nothing to fail on.
+    #[test]
+    fn the_old_answer_is_removed_and_nothing_else() {
+        let home = dbee_testkit::temp_home(None, None);
+        let dir = home.home.join("config");
+        remove_old_answer(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(OLD_ANSWER), r#"{"version":1,"checkedAt":1,"latest":"0.5.0"}"#).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        remove_old_answer(&dir);
+        assert!(!dir.join(OLD_ANSWER).exists());
+        assert!(dir.join("settings.json").exists(), "the settings stay");
+        remove_old_answer(&dir);
+        // A folder of that name cannot be removed as a file: it stays, and the start goes on.
+        std::fs::create_dir(dir.join(OLD_ANSWER)).unwrap();
+        remove_old_answer(&dir);
+        assert!(dir.join(OLD_ANSWER).is_dir());
     }
 }

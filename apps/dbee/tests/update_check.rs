@@ -118,6 +118,38 @@ fn the_real_app_finds_a_newer_release_and_offers_its_download() {
     assert_eq!(heard.lock().unwrap().len(), 1, "no second request");
 }
 
+/// Every start checks: a second start on the same home, moments after the first, asks again and
+/// shows the button once its own check has answered. The answer older versions kept in the
+/// settings folder (`update-check.json`) is removed at the start, and none is written.
+#[test]
+#[ignore = "opens a window on the desktop; run by hand: cargo test -p dbee --test update_check -- --ignored --nocapture"]
+fn every_start_of_the_real_app_checks_again() {
+    if no_display() {
+        return;
+    }
+    let root = dbee_testkit::repo_root();
+    let home = temp_home(None, None);
+    let (port, heard) = releases("0.3.1");
+    let url = format!("http://127.0.0.1:{port}/latest");
+    let env = [("DBEE_UPDATE_MANIFEST_URL", url.as_str()), ("DBEE_UPDATE_PRETEND_VERSION", "0.3.0")];
+    let settings = home.home.join(".config").join("dbee");
+    let kept = settings.join("update-check.json");
+    for start in 1..=2 {
+        if start == 2 {
+            // What an older version kept after the first start's check.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            std::fs::create_dir_all(&settings).unwrap();
+            std::fs::write(&kept, format!(r#"{{"version":1,"checkedAt":{now},"latest":"0.3.1"}}"#)).unwrap();
+        }
+        let mut app = App::start_with_env(&root, &home.home, SHOTS, &env);
+        assert!(!kept.exists(), "start {start}: no answer is kept in the settings folder");
+        app.until("the update button", |app| app.tag("update-button").is_some());
+        assert_eq!(heard.lock().unwrap().len(), start, "start {start}: one request at each start");
+        app.quit();
+    }
+    assert!(!kept.exists());
+}
+
 /// The click's own path, which the memory clipboard keeps the test above out of: with the system
 /// clipboard the real app starts the desktop's opener with the release's page as its one
 /// argument, in the root folder.

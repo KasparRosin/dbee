@@ -332,7 +332,7 @@ impl Session {
             log::warn!("the connections file could not be used; connections are kept in memory or start empty");
         }
         let update_check_enabled = dbee_config::load_update_check(o.config_dir.as_deref());
-        let updates = o.updates.map(update::Updater::start);
+        let updates = o.updates.map(|options| update::Updater::start(options, o.config_dir.as_deref()));
         let state = State::new(store, store_warning);
         Ok(Session {
             state,
