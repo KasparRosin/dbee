@@ -98,6 +98,19 @@ pub fn save_update_check(dir: Option<&Path>, on: bool) -> Result<(), SaveError> 
     save_field(dir, CHECK_FOR_UPDATES, on.into())
 }
 
+/// dbee 0.3.1 to 0.4.0 kept the last update check's answer in this file of the settings folder;
+/// nothing reads it.
+const UPDATE_CHECK_FILE: &str = "update-check.json";
+
+/// Removes [`UPDATE_CHECK_FILE`] from the settings folder `dir`; a file that is not there is no
+/// error.
+pub fn remove_update_check_file(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(UPDATE_CHECK_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 /// A folder a transfer dialog opens in: the one its last run used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Folder {
@@ -377,6 +390,20 @@ mod tests {
         assert_eq!(load_theme(Some(&th.home)), ThemeChoice::Light);
         write(&th.home, r#"{"version":2}"#);
         assert!(matches!(save_update_check(Some(&th.home), false), Err(SaveError::Newer(_))));
+    }
+
+    #[test]
+    fn the_update_check_file_is_removed_and_nothing_else() {
+        let th = dbee_testkit::temp_home(None, None);
+        let dir = th.home.join("config");
+        remove_update_check_file(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        remove_update_check_file(&dir).unwrap();
+        std::fs::write(dir.join(UPDATE_CHECK_FILE), "{}").unwrap();
+        save_theme(Some(&dir), ThemeChoice::Dark).unwrap();
+        remove_update_check_file(&dir).unwrap();
+        assert!(!dir.join(UPDATE_CHECK_FILE).exists());
+        assert_eq!(load_theme(Some(&dir)), ThemeChoice::Dark, "the settings stay");
     }
 
     #[test]

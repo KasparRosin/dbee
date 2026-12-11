@@ -107,9 +107,8 @@ fn the_real_app_finds_a_newer_release_and_offers_its_download() {
     app.click("update-button");
     assert_eq!(app.inspect()["openedUrl"], PAGE);
 
-    // No answer is kept, and the setting is.
+    // The setting is kept.
     let settings = home.home.join(".config").join("dbee");
-    assert!(!settings.join("update-check.json").exists());
     assert_eq!(app.execute("app.setUpdateCheck", json!({ "enabled": false })), json!({ "enabled": false }));
     let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(settings.join("settings.json")).unwrap()).unwrap();
     assert_eq!(kept["checkForUpdates"], false);
@@ -119,8 +118,9 @@ fn the_real_app_finds_a_newer_release_and_offers_its_download() {
 }
 
 /// Every start checks: a second start on the same home, moments after the first, asks again and
-/// shows the button once its own check has answered. The answer older versions kept in the
-/// settings folder (`update-check.json`) is removed at the start, and none is written.
+/// shows the button once its own check has answered. An `update-check.json` in the settings
+/// folder is removed at the start, which shows that the app hands the session that folder, and
+/// none is written.
 #[test]
 #[ignore = "opens a window on the desktop; run by hand: cargo test -p dbee --test update_check -- --ignored --nocapture"]
 fn every_start_of_the_real_app_checks_again() {
@@ -136,13 +136,11 @@ fn every_start_of_the_real_app_checks_again() {
     let kept = settings.join("update-check.json");
     for start in 1..=2 {
         if start == 2 {
-            // What an older version kept after the first start's check.
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             std::fs::create_dir_all(&settings).unwrap();
-            std::fs::write(&kept, format!(r#"{{"version":1,"checkedAt":{now},"latest":"0.3.1"}}"#)).unwrap();
+            std::fs::write(&kept, "{}").unwrap();
         }
         let mut app = App::start_with_env(&root, &home.home, SHOTS, &env);
-        assert!(!kept.exists(), "start {start}: no answer is kept in the settings folder");
+        assert!(!kept.exists(), "start {start}: there is no update-check.json");
         app.until("the update button", |app| app.tag("update-button").is_some());
         assert_eq!(heard.lock().unwrap().len(), start, "start {start}: one request at each start");
         app.quit();

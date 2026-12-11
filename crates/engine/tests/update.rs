@@ -329,46 +329,6 @@ fn the_setting_turns_the_automatic_check_off_and_is_kept() {
     assert_eq!(second.journal().last().map(|(id, p)| (id.as_str(), p.clone())), Some(("app.setUpdateCheck", json!({ "enabled": true }))));
 }
 
-/// Writes the answer older versions kept in `dir`: a check of a moment ago that found `latest`.
-fn old_answer(dir: &std::path::Path, latest: &str) -> std::path::PathBuf {
-    std::fs::create_dir_all(dir).unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let file = dir.join("update-check.json");
-    std::fs::write(&file, format!(r#"{{"version":1,"checkedAt":{now},"latest":"{latest}"}}"#)).unwrap();
-    file
-}
-
-/// A start within hours of the last check still learns of a release published since: every start
-/// checks, `first_check` after it, whatever an older version kept in the settings folder. That
-/// file is removed at the start, as nothing reads it any more.
-#[test]
-fn every_start_checks_and_removes_the_answer_an_older_version_kept() {
-    let home = temp_home(None, None);
-    let kept = old_answer(&home.home.join("config"), "0.3.1");
-    let fetch = FakeFetch::release("0.3.2");
-    let first_check = Duration::from_millis(300);
-    let mut s = session_in_adjusted(home, |o| o.updates = Some(Updates { automatic: true, first_check, ..updates(&fetch) }));
-    assert_eq!(s.state().update, UpdateState::None, "no offer before this start's check has answered");
-    assert!(!kept.exists(), "the answer an older version kept is removed at the start");
-    let next = s.next_update_check().unwrap();
-    assert!(next <= first_check, "the first check runs `first_check` after the start: {next:?}");
-    pump_until(&mut s, |s| s.state().update != UpdateState::None);
-    assert_eq!(fetch.calls(), 1);
-    assert!(matches!(&s.state().update, UpdateState::Available(o) if o.to == Version::new(0, 3, 2)), "the offer is this check's answer");
-    assert!(!kept.exists(), "and no answer is written in its place");
-}
-
-/// A run that never checks for updates (a test, an isolated run, a development build) leaves the
-/// settings folder as it found it.
-#[test]
-fn a_run_that_never_checks_leaves_the_old_answer_alone() {
-    let home = temp_home(None, None);
-    let kept = old_answer(&home.home.join("config"), "0.3.1");
-    let s = session_in_adjusted(home, |o| o.updates = None);
-    assert_eq!(s.state().update, UpdateState::None);
-    assert!(kept.exists());
-}
-
 fn installing() -> (common::TestSession, Arc<FakeFetch>, Sender<Result<(), String>>) {
     let fetch = FakeFetch::release("0.4.0");
     let (installer, end) = FakeInstall::new();
