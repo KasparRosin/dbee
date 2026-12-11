@@ -488,6 +488,46 @@ fn a_check_from_about_that_finds_nothing_newer_says_up_to_date() {
     assert!(button(&mut ui).is_none(), "the offer is gone");
 }
 
+/// The same answer again shows the one toast and starts its time again: a second check that
+/// answers near the end of the first toast's time keeps the toast shown past that end, for a
+/// whole toast's time.
+#[test]
+fn the_same_answer_again_starts_the_toasts_time_again() {
+    /// How long a result's toast shows, on egui's clock.
+    const SHOWS: f64 = 4.0;
+    let words = "dbee 0.3.1 is available: DOWNLOAD opens its page.";
+    let (fetch, gate) = FakeFetch::gated("0.3.1");
+    let mut ui = Ui::window(Setup { size: SIZE, updates: Some(by_hand(&fetch)), step: Some(0.05), ..Setup::default() });
+    gate.send(()).unwrap();
+    open_about(&mut ui);
+    ui.click("menu-app.checkForUpdates");
+    // The frame that first draws the toast starts its time.
+    ui.until("the first answer's toast", |ui| ui.harness.state().tags().rect("notice").is_some());
+    let first_end = ui.clock() + SHOWS;
+    // The second check waits at the gate while the toast's time runs on to near its end.
+    open_about(&mut ui);
+    ui.click("menu-app.checkForUpdates");
+    while ui.clock() < first_end - 0.5 {
+        ui.frame();
+    }
+    assert_eq!(ui.value("notice"), words);
+    // Its answer comes in with egui's clock standing still, however long the job takes.
+    let answered = ui.clock();
+    ui.harness.input_mut().time = Some(answered);
+    gate.send(()).unwrap();
+    ui.until("the second answer", |ui| !ui.harness.state().session().running("app.checkForUpdates"));
+    ui.harness.input_mut().time = None;
+    while ui.clock() < first_end + 0.5 {
+        ui.frame();
+    }
+    assert_eq!(ui.value("notice"), words, "shown past the first answer's end");
+    assert!(ui.tag("notice-2").is_none(), "one toast");
+    while ui.clock() < answered + SHOWS + 0.5 {
+        ui.frame();
+    }
+    assert!(ui.tag("notice").is_none(), "gone a toast's time after the second answer");
+}
+
 /// A check from About that finds a newer release while an install runs names the release alone:
 /// the button keeps showing the install.
 #[test]
