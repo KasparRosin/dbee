@@ -13,7 +13,7 @@ Why alpha: all six alpha gate rows work end to end, measured in the real window 
 | Overall parity with Beekeeper Studio | ~30 % | estimated (weighted dimensions, [target-app-parity](docs/target-app-parity.md)) |
 | Alpha gate rows that pass | 6 of 6, on all four engines | measured (`m1_day`, `m2_day`, `m4_day` and the test suites, [roadmap](docs/roadmap.md)) |
 | Commands registered | 84: 73 engine, 11 UI-only | measured (the command tables counted again on 2026-12-08) |
-| Tests | 2,870 `#[test]` attributes in 192,321 lines of Rust in 337 files; the test harness lists 3,206 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-12-10) |
+| Tests | 2,882 `#[test]` attributes in 192,635 lines of Rust in 336 files; the test harness lists 3,218 tests, the ignored ones included | measured (`cargo xtask stats --exact`, 2026-12-11) |
 
 ## By dimension
 
@@ -61,8 +61,8 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 | Date | Entry |
 |---|---|
+| 2026-12-11 | The update check runs a few seconds after every start and then every hour, and keeps no answer between runs (a copy restarted within six hours of its last check missed a release published in between). A new About menu after Query names the running version and has Check for Updates, which shows what it found as a toast. 0.4.0 and earlier check once a day and keep the answer for six hours. |
 | 2026-12-07 | M4 "Import and export" built: a table, the rows a table tab shows, several tables or a query result to CSV, JSON, JSON Lines or SQL (a result cut at 10,000 rows is run again in full when it only reads); a whole database as a dump (`pg_dump`, `mysqldump`, `mariadb-dump`; SQLite as a copy of its file); a CSV, JSON or JSON Lines file into a table or as a new table (UTF-8, UTF-16, Windows-1252 or -1257); a dump into a new database, run by each database's own client; progress and CANCEL in the footer. Nothing replaces an open database. The M4 day runs in the real window (`apps/dbee/tests/m4_day.rs`); the rest in the tests listed in [file-format-parity](docs/file-format-parity.md). Not run for this entry. The alpha gate's sixth row, export to a file, now works end to end: six of six. Stage unchanged. |
-| 2026-12-11 | The update check runs a few seconds after every start and then every hour, and keeps no answer between runs (a copy restarted within six hours of its last answer showed no update button). A new About menu after Query names the running version and has Check for Updates, which shows what it found as a toast. It ships in 0.4.1. |
 | 2026-11-26 | A click on `DOWNLOAD <version>` starts the desktop's opener with the release's page (run on Linux with a stand-in opener; a real browser, macOS and Windows were not run). In 0.3.1 and 0.3.2 the click opens nothing, so those two are updated by hand ([decisions.md](docs/decisions.md), 2026-11-26; [gaps.md](docs/gaps.md) entry 59). Releases carry a signed checksum file from 0.3.1 on. |
 | 2026-11-25 | A click on a column header of a query tab's result sorts it (asc, desc, then as the server sent it), as it does in a table tab. The result is sorted in memory, among the rows it holds, by dbee's own rules, not the database's `ORDER BY` ([decisions.md](docs/decisions.md), 2026-11-25; [gaps.md](docs/gaps.md) entries 7 and 89). |
 | 2026-11-23 | The update check: an installed copy asks GitHub for the newest release once a day, and when one is newer the right end of the menu bar reads `DOWNLOAD <version>`, which opens the release's page. Each package now says how it was installed. dbee installs nothing by itself yet, and releases are not signed ([gaps.md](docs/gaps.md) entry 59). |
@@ -82,7 +82,7 @@ Breadth grades Beekeeper's observed feature list row by row: done 1, partial 0.5
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-11 | minor | Progress log: the update check runs at every start and every hour and keeps no answer; an About menu with Check for Updates. Numbers unchanged. |
+| 2026-12-11 | minor | Progress log: the update check runs at every start and every hour and keeps no answer; an About menu with Check for Updates. Tests measured again with `cargo xtask stats --exact`: 2,882 `#[test]` attributes in 192,635 lines of Rust in 336 files, 3,218 tests listed by the harness. Parity numbers unchanged; the commands were not counted again. |
 | 2026-12-10 | minor | Tests measured again with `cargo xtask stats --exact`: 2,870 `#[test]` attributes in 192,321 lines of Rust in 337 files, 3,206 tests listed by the harness. Parity numbers unchanged; the commands were not counted again. |
 | 2026-12-08 | minor | Commands counted again from the command tables: 84 (73 engine, 11 UI-only). Tests measured again with `cargo xtask stats --exact`: 2,858 `#[test]` attributes in 191,888 lines of Rust in 337 files, 3,194 tests listed by the harness. Parity numbers unchanged. |
 | 2026-12-08 | major | The stage is alpha, next beta, set by the maintainer: dbee is released (0.3.4 in the workspace) and the alpha gate's six rows work end to end. The stage no longer waits for a day of real use. The overall parity and every dimension are unchanged. |

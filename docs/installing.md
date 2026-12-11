@@ -51,14 +51,14 @@ Unpack `dbee-<version>-freebsd-x86_64.tar.gz` and run `bin/dbee`.
 
 ## Updates
 
-dbee looks for a newer release by itself: a few seconds after every start, and then every hour while it is open, it asks GitHub for the newest release's checksum file. When a newer release is out, the right end of the menu bar reads `DOWNLOAD <version>`; a click opens that release's page in the browser, and you install it as you did the first time. In 0.3.1 and 0.3.2 the click does nothing: open the [Releases page](https://github.com/KasparRosin/dbee/releases) yourself. dbee does not install anything by itself. With no newer release nothing is shown there. dbee keeps no answer between runs, so a restarted copy asks again.
+dbee looks for a newer release by itself: a few seconds after every start, and then every hour while it is open, it asks GitHub for the newest release's checksum file. When a newer release is out, the right end of the menu bar reads `DOWNLOAD <version>`; a click opens that release's page in the browser, and you install it as you did the first time. In 0.3.1 and 0.3.2 the click does nothing: open the [Releases page](https://github.com/KasparRosin/dbee/releases) yourself. dbee does not install anything by itself. With no newer release nothing is shown there. 0.4.0 and earlier ask once a day, keep the answer for six hours and have no About menu.
 
 To check by hand:
 
 1. Open the **About** menu.
 2. Choose **Check for Updates**.
 
-The answer shows as a message. The entry is off while a check runs, and in a run that never checks (a copy run from a build folder, or started with `DBEE_NO_UPDATE_CHECK=1` or `DBEE_NO_PREFS`).
+The entry is off in a copy run from a build folder and in one started with `DBEE_NO_UPDATE_CHECK=1` or `DBEE_NO_PREFS`.
 
 What the check sends, and how to turn it off: [SECURITY.md](../SECURITY.md#what-dbee-sends-by-itself).
 

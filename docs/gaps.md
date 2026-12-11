@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-11 · **Change:** minor (entries 59 and 65: the update check timing, the About menu) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-11 · **Change:** minor (entries 59 and 65: the update check timing, the About menu; entry 96: the settings folder from an empty or relative variable) · **Target:** Beekeeper Studio 5.5.7
 
 Ranked by user impact; pick from the top. Each entry says what is missing or limited, the evidence a reviewer can rerun, who it hurts and an estimate. Hours are agent wall-clock hours, **estimated**. Timings are **measured**, in a dev build (the workspace's dev profile: dbee's crates at opt-level 1, dependencies at 2). They are quoted from [`target-app-parity.md`](target-app-parity.md), "Performance", which holds every measurement with its machine, runs and load averages.
 
@@ -667,10 +667,18 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 - **Impact:** a sorted column of names with accents, of enum labels or of intervals can be in another order than the database would give. An `ORDER BY` in the statement gives the database's.
 - **Estimate:** not estimated: per type, dbee would need the engine's own order (an enum's labels from the catalog, a collation's rules), or to ask the database, which the decision rules out.
 
+### 96. An empty or relative config variable puts the settings folder in the working folder (S)
+
+- **Limit:** `config_dir` (`apps/dbee/src/main.rs`) takes `XDG_CONFIG_HOME` as it is when it is set, so an empty one or a relative one (a literal `~/.config`, for example) gives a settings folder relative to the folder dbee was started in; an empty `HOME` (macOS, and Linux without `XDG_CONFIG_HOME`) or `APPDATA` (Windows) does the same. Settings, connections and logs are then kept there, and every start removes an `update-check.json` there. The XDG specification says empty and relative values are to be ignored; dbee does not ignore them. It is older than the update check's change.
+- **Evidence:** `config_dir` in `apps/dbee/src/main.rs`: `var_os` and `PathBuf::from` with no test for empty or relative.
+- **Impact:** small: it needs such a value in the environment; dbee then writes its files into whatever folder it was started in.
+- **Estimate:** not estimated.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | minor | Entry 96: an empty or relative `XDG_CONFIG_HOME`, or an empty `HOME` or `APPDATA`, gives a settings folder relative to the working folder. |
 | 2026-12-11 | minor | Entry 59: the check runs at every start and every hour and keeps no answer. Entry 65: an About menu exists (the running version, Check for Updates); the Help menu and About's credits do not. |
 | 2026-12-10 | minor | Entry 95: a new table on MySQL or MariaDB whose `CREATE TABLE` answer was lost may stay, empty, and the failure names no `leftTable`. |
 | 2026-12-10 | minor | Entry 94: the MariaDB `--ssl-fp` refusal applies wherever dbee would give the tool the certificate its connection accepted; the tools run in the `.deb`, `.rpm`, AppImage and `.tar.gz` builds. Entry 95: a killed export or SQLite import leaves its part file; a file that appeared at a later table's destination is never replaced; so is one that appeared at the destination of one table or a query result while it ran, which fails with the overwrite question's words. |
