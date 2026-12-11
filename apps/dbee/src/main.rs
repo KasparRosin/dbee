@@ -26,7 +26,7 @@
 //!   ([`SessionOptions::allowed_dirs`]). With `DBEE_ALLOW_TARGETS` set and this not, no folder is
 //!   allowed.
 //! - The update check ([`updates`]) asks GitHub for the newest release a few seconds after the
-//!   start and once a day. `DBEE_NO_UPDATE_CHECK=1` turns it off for good; it is also off in an
+//!   start and every hour. `DBEE_NO_UPDATE_CHECK=1` turns it off for good; it is also off in an
 //!   isolated run (`DBEE_ALLOW_TARGETS`), with `DBEE_NO_PREFS`, and in a development build (a
 //!   binary under a cargo target folder). `DBEE_UPDATE_MANIFEST_URL` and
 //!   `DBEE_UPDATE_PRETEND_VERSION` are test aids, taken only for `http://127.0.0.1:<port>`

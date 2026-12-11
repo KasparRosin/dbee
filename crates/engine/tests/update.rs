@@ -222,8 +222,9 @@ fn pump_until(s: &mut Session, done: impl Fn(&Session) -> bool) -> Vec<Result<se
     results
 }
 
+/// A copy left open learns of a release within the hour it is published.
 #[test]
-fn the_automatic_check_runs_by_itself_after_the_start() {
+fn the_automatic_check_runs_after_the_start_and_again_an_hour_later() {
     let fetch = FakeFetch::release("0.3.1");
     let mut s = with(Updates { automatic: true, ..updates(&fetch) });
     assert_eq!(s.inspect()["update"]["checks"], "automatic");
@@ -231,9 +232,9 @@ fn the_automatic_check_runs_by_itself_after_the_start() {
     let results = pump_until(&mut s, |s| matches!(s.state().update, UpdateState::Available(_)));
     assert!(results.iter().all(Result::is_ok));
     assert_eq!(fetch.calls(), 1);
-    // The next one is a day away.
+    // The next one is an hour away.
     let next = s.next_update_check().unwrap();
-    assert!(next > Duration::from_secs(23 * 60 * 60) && next <= Duration::from_secs(24 * 60 * 60), "{next:?}");
+    assert!(next > Duration::from_secs(59 * 60) && next <= Duration::from_secs(60 * 60), "{next:?}");
     s.pump();
     assert!(!s.busy());
     assert_eq!(fetch.calls(), 1);

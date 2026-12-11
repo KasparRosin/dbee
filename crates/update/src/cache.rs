@@ -25,8 +25,9 @@ pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// How long an answer is good for across restarts.
 pub const FRESH: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How long after a check the next one runs while the app stays open.
-pub const RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long after an automatic check the next one runs while the app stays open: an hour, so a
+/// copy left open learns of a release within the hour it is published.
+pub const RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// What the last check found.
 #[derive(Clone, Debug, PartialEq, Eq)]
