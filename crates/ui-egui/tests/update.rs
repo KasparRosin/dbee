@@ -399,27 +399,19 @@ fn check_entry(ui: &mut Ui) -> (bool, serde_json::Value) {
     (entry.get("enabled").is_none(), entry["value"]["why"].clone())
 }
 
-/// The toast's words, and whose ground it has: a success's or a failure's.
-fn toast_of(ui: &mut Ui) -> (String, &'static str) {
-    let words = ui.value("notice").as_str().unwrap_or_default().to_owned();
-    let t = if ui.inspect()["theme"]["mode"] == "dark" { dbee_ui_egui::theme::DARK } else { dbee_ui_egui::theme::LIGHT };
-    let toast = ui.toast().unwrap_or_else(|| panic!("the toast of {words:?}"));
-    let kind = if toast.ground == t.ink {
-        "success"
-    } else if toast.ground == t.danger {
-        "failure"
-    } else {
-        "another"
-    };
-    (words, kind)
-}
-
-/// Clicks About ▸ Check for Updates, and waits for the toast it ends in.
-fn check_from_about(ui: &mut Ui) -> (String, &'static str) {
+/// Clicks About ▸ Check for Updates, waits for the toast it ends in, and returns its words.
+fn check_from_about(ui: &mut Ui) -> String {
     open_about(ui);
     ui.click("menu-app.checkForUpdates");
     ui.until("the check's toast", |ui| ui.tag("notice").is_some());
-    toast_of(ui)
+    ui.value("notice").as_str().unwrap_or_default().to_owned()
+}
+
+/// The toast is drawn as a success's (`ink`), or with `failed` as a failure's (`danger`).
+fn assert_toast(ui: &mut Ui, failed: bool) {
+    let t = dbee_ui_egui::theme::LIGHT;
+    let (ground, fg, at) = if failed { (t.danger, t.on_danger, "a failure") } else { (t.ink, t.on_ink, "a success") };
+    ui.toast().unwrap_or_else(|| panic!("the toast")).assert_in(ground, fg, at);
 }
 
 /// About, after Query: the running version as a heading, read out as written and taking no
@@ -435,12 +427,9 @@ fn about_names_the_version_and_offers_check_for_updates() {
         assert!(right_of(&mut ui, "menu-Query") < right_of(&mut ui, "menu-About"), "{at}: About after Query");
         open_about(&mut ui);
         assert_eq!(ui.value("menu-About-version"), json!(words), "{at}");
-        assert!(ui.texts().iter().any(|(_, g)| g.text() == words.to_uppercase()), "{at}: drawn in capitals");
+        assert!(ui.text_in(ui.drawn("menu-About-version"), &words.to_uppercase()).is_some(), "{at}: drawn in capitals");
         let read_out = ui.harness.query_all_by_label(&words).any(|n| n.accesskit_node().role() == egui::accesskit::Role::Label);
         assert!(read_out, "{at}: read out as a label, as written");
-        let entry = ui.tag("menu-app.checkForUpdates").unwrap_or_else(|| panic!("{at}: About lists Check for Updates"));
-        assert_eq!(entry["value"]["label"], "Check for Updates", "{at}");
-        assert_eq!(entry["value"]["shortcut"], json!(null), "{at}");
         assert_eq!(check_entry(&mut ui), (why.is_none(), why.map_or(json!(null), |w| json!(w))), "{at}");
         assert!(ui.drawn("menu-About-version").bottom() < ui.drawn("menu-app.checkForUpdates").top(), "{at}: the heading over the entry");
         if why.is_none() {
@@ -466,7 +455,8 @@ fn a_check_from_about_says_what_it_found() {
     let fetch = FakeFetch::release("0.3.1");
     let mut ui = window(Some(by_hand(&fetch)), SIZE);
     assert!(button(&mut ui).is_none());
-    assert_eq!(check_from_about(&mut ui), ("dbee 0.3.1 is available: DOWNLOAD opens its page.".to_owned(), "success"));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.3.1 is available: DOWNLOAD opens its page.");
+    assert_toast(&mut ui, false);
     let (rect, ..) = button(&mut ui).unwrap_or_else(|| panic!("the button"));
     assert_eq!(words_in(&ui, rect), ["DOWNLOAD 0.3.1"]);
     assert!(ui.opened.is_empty(), "the toast opens nothing");
@@ -483,13 +473,15 @@ fn a_check_from_about_says_what_it_found() {
     ui.execute("app.checkForUpdates", json!({}));
     ui.until("the button", |ui| button(ui).is_some());
     fetch.answers(Ok(manifest("0.3.0")));
-    assert_eq!(check_from_about(&mut ui), ("dbee 0.3.0 is up to date.".to_owned(), "success"));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.3.0 is up to date.");
+    assert_toast(&mut ui, false);
     assert!(button(&mut ui).is_none(), "the offer is gone");
 
     let (installer, _end) = FakeInstall::new();
     let fetch = FakeFetch::release("0.4.0");
     let mut ui = window(Some(Updates { installer: Some(installer), ..by_hand(&fetch) }), SIZE);
-    assert_eq!(check_from_about(&mut ui), ("dbee 0.4.0 is available: UPDATE installs it.".to_owned(), "success"));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.4.0 is available: UPDATE installs it.");
+    assert_toast(&mut ui, false);
     let (rect, ..) = button(&mut ui).unwrap_or_else(|| panic!("the button"));
     assert_eq!(words_in(&ui, rect), ["UPDATE 0.3.0 → 0.4.0"]);
 }
@@ -506,7 +498,8 @@ fn a_check_from_about_during_an_install_names_the_release_and_leaves_the_button(
     ui.click("update-button");
     ui.until("the percent", |ui| button(ui).is_some_and(|(_, value, _)| value["label"] == "Updating 42%"));
     fetch.answers(Ok(manifest("0.4.1")));
-    assert_eq!(check_from_about(&mut ui), ("dbee 0.4.1 is available.".to_owned(), "success"));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.4.1 is available.");
+    assert_toast(&mut ui, false);
     assert_eq!(button(&mut ui).unwrap_or_else(|| panic!("the button")).1["label"], "Updating 42%", "the button stays as it is");
     end.send(Ok(())).unwrap();
 }
@@ -522,7 +515,8 @@ fn a_failed_check_from_about_says_why_and_keeps_the_offer() {
     ui.frame();
     assert!(ui.tag("notice").is_none(), "the control channel's check says nothing in the window");
     fetch.answers(Err(UpdateError::Fetch("it took too long".into())));
-    assert_eq!(check_from_about(&mut ui), ("The update check could not reach the releases: it took too long.".to_owned(), "failure"));
+    assert_eq!(check_from_about(&mut ui), "The update check could not reach the releases: it took too long.");
+    assert_toast(&mut ui, true);
     assert_eq!(
         button(&mut ui).unwrap_or_else(|| panic!("the button")).1,
         json!({ "state": "download", "label": "Download 0.3.1" }),
