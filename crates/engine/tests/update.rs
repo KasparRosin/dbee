@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{T, session_adjusted, session_in_adjusted};
+use common::{T, session_adjusted, session_in, session_in_adjusted};
 use dbee_engine::{EngineError, Outcome, Session, SessionOptions, UpdateState, Updates};
 use dbee_testkit::temp_home;
 use dbee_update::{Fetch, Install, InstallKind, Offer, Os, Platform, Progress, Repo, UpdateError, Version};
@@ -294,15 +294,15 @@ fn a_failed_automatic_check_is_silent() {
     }
 }
 
-/// A session with a settings folder removes the answer dbee 0.3.1 to 0.4.0 kept there, whether
-/// it checks for updates or not.
+/// A session with a settings folder removes the answer dbee 0.3.1 to 0.4.0 kept there, also a
+/// session that never checks for updates, as this one.
 #[test]
 fn a_session_removes_the_answer_an_older_version_kept() {
     let home = temp_home(None, None);
     let file = home.home.join("config").join("update-check.json");
     std::fs::create_dir_all(home.home.join("config")).unwrap();
     std::fs::write(&file, "{}").unwrap();
-    let _s = session_in_adjusted(home, |_| {});
+    let _s = session_in(home);
     assert!(!file.exists());
 }
 
