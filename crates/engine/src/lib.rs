@@ -324,23 +324,22 @@ impl std::fmt::Debug for Session {
 impl Session {
     /// A session on the connection screen, with its job runtime (2 worker threads named
     /// `dbee-db`). A damaged or unreadable connections file is not an error: the store is then
-    /// empty and [`State::store_warning`] says why.
+    /// empty and [`State::store_warning`] says why. The settings folder loses its
+    /// `update-check.json` ([`dbee_config::remove_update_check_file`]).
     pub fn new(o: SessionOptions) -> Result<Session, EngineError> {
         let jobs = jobs::Jobs::new(o.notify)?;
         let (store, store_warning) = ConnectionStore::load(o.config_dir.as_deref());
         if store_warning.is_some() {
             log::warn!("the connections file could not be used; connections are kept in memory or start empty");
         }
+        if let Some(dir) = o.config_dir.as_deref()
+            && let Err(e) = dbee_config::remove_update_check_file(dir)
+        {
+            log::debug!("update-check.json in the settings folder was not removed ({})", e.kind());
+        }
         let update_check_enabled = dbee_config::load_update_check(o.config_dir.as_deref());
-        let (updates, update) = match o.updates {
-            Some(options) => {
-                let (updater, state) = update::Updater::start(options, o.config_dir.clone());
-                (Some(updater), state)
-            }
-            None => (None, UpdateState::None),
-        };
-        let mut state = State::new(store, store_warning);
-        state.update = update;
+        let updates = o.updates.map(update::Updater::start);
+        let state = State::new(store, store_warning);
         Ok(Session {
             state,
             jobs,

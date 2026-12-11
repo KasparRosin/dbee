@@ -1,8 +1,8 @@
 # Contributors in the About window
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-10-15 · **Change:** major (scaffold)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (the About menu exists; the credits are still planned)
 
-The About window will credit everyone who contributed to dbee. **(planned: the About window does not exist yet; the data files and `cargo xtask contributors` do.)**
+The About window will credit everyone who contributed to dbee. **(planned: the About menu exists, with the running version and Check for Updates, but not these lists; the data files and `cargo xtask contributors` do.)**
 
 ## What the About window will show
 

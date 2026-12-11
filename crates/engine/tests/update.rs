@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{T, session_adjusted, session_in_adjusted};
+use common::{T, session_adjusted, session_in, session_in_adjusted};
 use dbee_engine::{EngineError, Outcome, Session, SessionOptions, UpdateState, Updates};
 use dbee_testkit::temp_home;
 use dbee_update::{Fetch, Install, InstallKind, Offer, Os, Platform, Progress, Repo, UpdateError, Version};
@@ -86,9 +86,12 @@ fn updates(fetch: &Arc<FakeFetch>) -> Updates {
         repo: Repo::default(),
         automatic: false,
         first_check: Duration::ZERO,
-        remember: false,
     }
 }
+
+/// What tells "an hour away" from "five minutes away" here, whatever the machine's speed; the
+/// exact times are proven on fixed times in the engine's unit tests of its clock.
+const HALF_AN_HOUR: Duration = Duration::from_secs(30 * 60);
 
 fn with(updates: Updates) -> common::TestSession {
     session_adjusted(|o: &mut SessionOptions| o.updates = Some(updates))
@@ -150,8 +153,8 @@ fn every_install_kind_gets_the_download_while_there_is_no_install_step() {
 }
 
 #[test]
-fn the_same_an_older_or_a_pre_release_is_no_offer() {
-    for latest in ["0.3.0", "0.2.9", "0.4.0-rc.1"] {
+fn the_same_an_older_a_pre_release_or_one_with_build_metadata_is_no_offer() {
+    for latest in ["0.3.0", "0.2.9", "0.4.0-rc.1", "0.4.0+a-word-from-the-manifest"] {
         let fetch = FakeFetch::release(latest);
         let mut s = with(updates(&fetch));
         let answer = check(&mut s).unwrap();
@@ -222,8 +225,9 @@ fn pump_until(s: &mut Session, done: impl Fn(&Session) -> bool) -> Vec<Result<se
     results
 }
 
+/// A copy left open learns of a release within the hour it is published.
 #[test]
-fn the_automatic_check_runs_by_itself_after_the_start() {
+fn the_automatic_check_runs_after_the_start_and_puts_the_next_an_hour_away() {
     let fetch = FakeFetch::release("0.3.1");
     let mut s = with(Updates { automatic: true, ..updates(&fetch) });
     assert_eq!(s.inspect()["update"]["checks"], "automatic");
@@ -231,12 +235,51 @@ fn the_automatic_check_runs_by_itself_after_the_start() {
     let results = pump_until(&mut s, |s| matches!(s.state().update, UpdateState::Available(_)));
     assert!(results.iter().all(Result::is_ok));
     assert_eq!(fetch.calls(), 1);
-    // The next one is a day away.
+    // The next one is an hour away.
     let next = s.next_update_check().unwrap();
-    assert!(next > Duration::from_secs(23 * 60 * 60) && next <= Duration::from_secs(24 * 60 * 60), "{next:?}");
+    assert!(next > HALF_AN_HOUR && next <= Duration::from_secs(60 * 60), "{next:?}");
     s.pump();
     assert!(!s.busy());
     assert_eq!(fetch.calls(), 1);
+}
+
+/// A check by hand puts the next automatic check an hour away, as an automatic one does, so a
+/// check from the menu just before the automatic one is due is not followed by a second request.
+#[test]
+fn a_check_by_hand_puts_the_next_automatic_check_an_hour_away() {
+    let fetch = FakeFetch::release("0.3.1");
+    let mut s = with(Updates { automatic: true, ..updates(&fetch) });
+    assert_eq!(s.next_update_check(), Some(Duration::ZERO), "the automatic check is due");
+    // Nothing pumps before the click: the check by hand is the first.
+    check(&mut s).unwrap();
+    assert_eq!(fetch.calls(), 1);
+    let next = s.next_update_check().unwrap();
+    assert!(next > HALF_AN_HOUR && next <= Duration::from_secs(60 * 60), "{next:?}");
+    s.pump();
+    assert!(!s.busy(), "no automatic check follows");
+    assert_eq!(fetch.calls(), 1);
+}
+
+/// A check that ends with no answer, automatic or by hand, is tried again five minutes later: a
+/// start before the network is up still learns of a release within minutes. An answer in between
+/// makes the next check with none the first of its row again.
+#[test]
+fn a_check_with_no_answer_is_tried_again_five_minutes_later() {
+    let soon = |s: &Session, at: &str| {
+        let next = s.next_update_check().unwrap();
+        assert!(next <= Duration::from_secs(5 * 60), "{at}: {next:?}");
+    };
+    let no_answer = || Err(UpdateError::Fetch("the connection failed".into()));
+    let fetch = FakeFetch::new(no_answer());
+    let mut s = with(Updates { automatic: true, ..updates(&fetch) });
+    assert_eq!(pump_until(&mut s, |s| fetch.calls() == 1 && !s.busy()), [Ok(json!({ "checked": false }))]);
+    soon(&s, "automatic");
+    fetch.answers(Ok(manifest("0.3.1")));
+    check(&mut s).unwrap();
+    assert!(s.next_update_check().unwrap() > HALF_AN_HOUR, "an answer");
+    fetch.answers(no_answer());
+    check(&mut s).unwrap_err();
+    soon(&s, "by hand, after an answer");
 }
 
 #[test]
@@ -249,6 +292,18 @@ fn a_failed_automatic_check_is_silent() {
         assert_eq!(s.state().update, UpdateState::None);
         assert!(s.take_ui_requests().is_empty(), "no notice and no dialog");
     }
+}
+
+/// A session with a settings folder removes the answer dbee 0.3.1 to 0.4.0 kept there, also a
+/// session that never checks for updates, as this one.
+#[test]
+fn a_session_removes_the_answer_an_older_version_kept() {
+    let home = temp_home(None, None);
+    let file = home.home.join("config").join("update-check.json");
+    std::fs::create_dir_all(home.home.join("config")).unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    let _s = session_in(home);
+    assert!(!file.exists());
 }
 
 #[test]
@@ -288,59 +343,6 @@ fn the_setting_turns_the_automatic_check_off_and_is_kept() {
     }
     assert!(second.update_check_automatic());
     assert_eq!(second.journal().last().map(|(id, p)| (id.as_str(), p.clone())), Some(("app.setUpdateCheck", json!({ "enabled": true }))));
-}
-
-#[test]
-fn a_fresh_answer_is_kept_across_a_restart() {
-    let home = temp_home(None, None);
-    let dir = home.home.join("config");
-    let fetch = FakeFetch::release("0.3.1");
-    let remembering = |fetch: &Arc<FakeFetch>| Updates { automatic: true, remember: true, first_check: Duration::from_secs(3600), ..updates(fetch) };
-    let mut s = session_in_adjusted(home, |o| o.updates = Some(remembering(&fetch)));
-    assert!(!dir.join("update-check.json").exists());
-    check(&mut s).unwrap();
-    let kept = std::fs::read_to_string(dir.join("update-check.json")).unwrap();
-    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
-    assert_eq!(kept["latest"], "0.3.1");
-    assert_eq!(kept["version"], 1);
-    assert!(kept["checkedAt"].as_u64().unwrap() > 1_700_000_000);
-
-    // The next start shows the offer at once and asks nobody for almost six hours.
-    let again = FakeFetch::release("0.3.1");
-    let mut second =
-        Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(remembering(&again)), ..SessionOptions::default() }).unwrap();
-    assert!(matches!(&second.state().update, UpdateState::Available(o) if o.to == Version::new(0, 3, 1)));
-    let next = second.next_update_check().unwrap();
-    assert!(next > Duration::from_secs(5 * 60 * 60) && next <= Duration::from_secs(6 * 60 * 60), "{next:?}");
-    second.pump();
-    assert!(!second.busy());
-    assert_eq!(again.calls(), 0);
-
-    // A copy that is that release by now is offered nothing.
-    let newer = Updates { current: Version::new(0, 3, 1), ..remembering(&again) };
-    let third = Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(newer), ..SessionOptions::default() }).unwrap();
-    assert_eq!(third.state().update, UpdateState::None);
-
-    // An answer that is old, from the future or no answer at all counts for nothing.
-    for text in [
-        r#"{"version":1,"checkedAt":1000,"latest":"0.3.1"}"#.to_string(),
-        r#"{"version":1,"checkedAt":99999999999,"latest":"0.3.1"}"#.to_string(),
-        "garbage{".to_string(),
-        " ".repeat(10_000),
-    ] {
-        std::fs::write(dir.join("update-check.json"), &text).unwrap();
-        let s =
-            Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(remembering(&again)), ..SessionOptions::default() }).unwrap();
-        assert_eq!(s.state().update, UpdateState::None, "{text:.40}");
-        assert_eq!(s.next_update_check().map(|d| d <= Duration::from_secs(3600)), Some(true));
-    }
-
-    // Without `remember` nothing is read and nothing is written.
-    std::fs::remove_file(dir.join("update-check.json")).unwrap();
-    let mut forgetful =
-        Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(updates(&again)), ..SessionOptions::default() }).unwrap();
-    check(&mut forgetful).unwrap();
-    assert!(!dir.join("update-check.json").exists());
 }
 
 fn installing() -> (common::TestSession, Arc<FakeFetch>, Sender<Result<(), String>>) {

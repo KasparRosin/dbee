@@ -1,7 +1,7 @@
-//! The update button in the window, in a kittest harness over [`DbeeApp::ui`], on fakes: a fetch
-//! that answers from memory and an install step the test steers. Nothing here reaches the
-//! network, and no page is opened: each window's browser is a stand-in that keeps the address it
-//! is handed, and the tests read that.
+//! The update button and About ▸ Check for Updates in the window, in a kittest harness over
+//! [`DbeeApp::ui`], on fakes: a fetch that answers from memory and an install step the test
+//! steers. Nothing here reaches the network, and no page is opened: each window's browser is a
+//! stand-in that keeps the address it is handed, and the tests read that.
 
 mod common;
 
@@ -18,18 +18,40 @@ use serde_json::json;
 
 const HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
-/// Answers with the manifest of one release.
-struct FakeFetch(Result<Vec<u8>, UpdateError>);
+/// The manifest of release `v`, with one file.
+fn manifest(v: &str) -> Vec<u8> {
+    format!("{HASH}  dbee-{v}-linux-x86_64.deb\n").into_bytes()
+}
+
+/// Answers with the manifest of one release, or what the test says later; with a gate, each
+/// answer waits until the test sends on it.
+struct FakeFetch {
+    answer: Mutex<Result<Vec<u8>, UpdateError>>,
+    gate: Option<Mutex<Receiver<()>>>,
+}
 
 impl FakeFetch {
     fn release(v: &str) -> Arc<FakeFetch> {
-        Arc::new(FakeFetch(Ok(format!("{HASH}  dbee-{v}-linux-x86_64.deb\n").into_bytes())))
+        Arc::new(FakeFetch { answer: Mutex::new(Ok(manifest(v))), gate: None })
+    }
+
+    /// A fetch of release `v` that answers each time the test sends on the sender.
+    fn gated(v: &str) -> (Arc<FakeFetch>, Sender<()>) {
+        let (tx, rx) = channel();
+        (Arc::new(FakeFetch { answer: Mutex::new(Ok(manifest(v))), gate: Some(Mutex::new(rx)) }), tx)
+    }
+
+    fn answers(&self, answer: Result<Vec<u8>, UpdateError>) {
+        *self.answer.lock().unwrap() = answer;
     }
 }
 
 impl Fetch for FakeFetch {
     fn manifest(&self) -> Result<Vec<u8>, UpdateError> {
-        self.0.clone()
+        if let Some(gate) = &self.gate {
+            gate.lock().unwrap().recv().map_err(|_| UpdateError::Fetch("the test went away".into()))?;
+        }
+        self.answer.lock().unwrap().clone()
     }
 }
 
@@ -65,8 +87,13 @@ fn updates(latest: &str) -> Updates {
         repo: Repo::default(),
         automatic: true,
         first_check: Duration::ZERO,
-        remember: false,
     }
+}
+
+/// The 0.3.0 copy of [`updates`] reading `fetch`, which checks only when asked, so that no
+/// automatic check races a click.
+fn by_hand(fetch: &Arc<FakeFetch>) -> Updates {
+    Updates { fetch: fetch.clone(), automatic: false, ..updates("0.3.0") }
 }
 
 fn window(updates: Option<Updates>, size: egui::Vec2) -> Ui {
@@ -146,7 +173,8 @@ fn download_appears_at_the_bars_right_end_on_both_screens() {
             (rect.height() - 24.0).abs() <= 0.5 && rect.top() >= MARGIN && rect.bottom() <= MARGIN + 30.0,
             "{screen}: a 24 box in the 30 bar: {rect:?}"
         );
-        let titles = right_of(&mut ui, "menu-Query").max(right_of(&mut ui, "menu-View"));
+        let titles = right_of(&mut ui, "menu-About");
+        assert!(right_of(&mut ui, "menu-Query") < titles, "{screen}: About is the last title");
         assert!(rect.left() >= titles + 12.0, "{screen}: clear of the titles");
         assert!(ui.tag("update-retry").is_none());
     }
@@ -266,21 +294,6 @@ fn a_page_that_does_not_open_says_so() {
     assert!(ui.copied().is_none());
 }
 
-/// A release whose page has an address dbee hands no browser (a version with build metadata,
-/// which the manifest's reader lets through and no release of dbee's carries): the click says so,
-/// names no address and hands the browser nothing.
-#[test]
-fn a_page_whose_address_is_not_a_plain_one_is_not_opened() {
-    let mut ui = window(Some(updates("0.3.1+a-word-from-the-manifest")), SIZE);
-    ui.until("the button", |ui| button(ui).is_some());
-    ui.click("update-button");
-    ui.frame();
-    assert_eq!(ui.value("notice"), "The page did not open: its address is not one dbee hands to a browser.");
-    assert!(ui.opened.is_empty());
-    assert_eq!(ui.inspect()["openedUrl"], json!(null));
-    assert!(ui.copied().is_none());
-}
-
 #[test]
 fn an_install_shows_update_updating_and_restart() {
     let (installer, end) = FakeInstall::new();
@@ -355,7 +368,7 @@ fn a_narrow_window_keeps_the_titles_and_drops_the_button() {
         let mut ui = window(Some(Updates { installer: Some(installer.clone()), ..updates("0.4.0") }), egui::vec2(width, 420.0));
         ui.until("the offer", |ui| ui.document()["update"]["state"] == "available");
         ui.frame();
-        let titles = right_of(&mut ui, "menu-Query");
+        let titles = right_of(&mut ui, "menu-About");
         match button(&mut ui) {
             Some((rect, ..)) => {
                 assert!(shown, "{width}: drawn at {rect:?}");
@@ -368,4 +381,228 @@ fn a_narrow_window_keeps_the_titles_and_drops_the_button() {
             }
         }
     }
+}
+
+/// This build's version, as the About menu names it.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Opens About from its title and draws its rows (a menu's first frame only sizes it).
+fn open_about(ui: &mut Ui) {
+    ui.click("menu-About");
+    ui.frame();
+    ui.frame();
+}
+
+/// Check for Updates as the open About menu draws it: whether it is on, and its reason when off.
+fn check_entry(ui: &mut Ui) -> (bool, serde_json::Value) {
+    let entry = ui.tag("menu-app.checkForUpdates").unwrap_or_else(|| panic!("About lists Check for Updates"));
+    (entry.get("enabled").is_none(), entry["value"]["why"].clone())
+}
+
+/// Clicks About ▸ Check for Updates, waits for the toast it ends in, and returns its words.
+fn check_from_about(ui: &mut Ui) -> String {
+    open_about(ui);
+    ui.click("menu-app.checkForUpdates");
+    ui.until("the check's toast", |ui| ui.tag("notice").is_some());
+    ui.value("notice").as_str().unwrap_or_default().to_owned()
+}
+
+/// The toast is drawn as a success's (`ink`), or with `failed` as a failure's (`danger`).
+fn assert_toast(ui: &mut Ui, failed: bool) {
+    let t = dbee_ui_egui::theme::LIGHT;
+    let (ground, fg, at) = if failed { (t.danger, t.on_danger, "a failure") } else { (t.ink, t.on_ink, "a success") };
+    ui.toast().unwrap_or_else(|| panic!("the toast")).assert_in(ground, fg, at);
+}
+
+/// About, after Query: the running version as a heading, read out as written and taking no
+/// focus, then Check for Updates, on in a run that checks and off with its reason in one that
+/// never does. The heading shows either way.
+#[test]
+fn about_names_the_version_and_offers_check_for_updates() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let words = format!("dbee {VERSION}");
+    for (updates, why) in [(Some(by_hand(&FakeFetch::release("0.3.0"))), None), (None, Some("update checks are off in this run"))] {
+        let at = if why.is_some() { "a run that never checks" } else { "a run that checks" };
+        let mut ui = window(updates, SIZE);
+        assert!(right_of(&mut ui, "menu-Query") < right_of(&mut ui, "menu-About"), "{at}: About after Query");
+        open_about(&mut ui);
+        assert_eq!(ui.value("menu-About-version"), json!(words), "{at}");
+        assert!(ui.text_in(ui.drawn("menu-About-version"), &words.to_uppercase()).is_some(), "{at}: drawn in capitals");
+        let read_out = ui.harness.query_all_by_label(&words).any(|n| n.accesskit_node().role() == egui::accesskit::Role::Label);
+        assert!(read_out, "{at}: read out as a label, as written");
+        assert_eq!(check_entry(&mut ui), (why.is_none(), why.map_or(json!(null), |w| json!(w))), "{at}");
+        assert!(ui.drawn("menu-About-version").bottom() < ui.drawn("menu-app.checkForUpdates").top(), "{at}: the heading over the entry");
+        if why.is_none() {
+            // Down on the open title passes the heading by.
+            ui.key("Escape");
+            ui.frame();
+            ui.focus("menu-About");
+            ui.key("Enter");
+            ui.frame();
+            ui.frame();
+            ui.key("ArrowDown");
+            ui.frame();
+            assert!(ui.focused("menu-app.checkForUpdates"), "{at}: Down lands on the entry");
+        }
+    }
+}
+
+/// A check from About that finds a release this copy downloads names it and DOWNLOAD in a
+/// success toast, and the button shows. The toast opens nothing; the button is the one place
+/// that acts.
+#[test]
+fn a_check_from_about_that_finds_a_download_names_download() {
+    let fetch = FakeFetch::release("0.3.1");
+    let mut ui = window(Some(by_hand(&fetch)), SIZE);
+    assert!(button(&mut ui).is_none());
+    assert_eq!(check_from_about(&mut ui), "dbee 0.3.1 is available: DOWNLOAD opens its page.");
+    assert_toast(&mut ui, false);
+    let (rect, ..) = button(&mut ui).unwrap_or_else(|| panic!("the button"));
+    assert_eq!(words_in(&ui, rect), ["DOWNLOAD 0.3.1"]);
+    assert!(ui.opened.is_empty(), "the toast opens nothing");
+}
+
+/// A check from About that finds a release this copy installs names it and UPDATE.
+#[test]
+fn a_check_from_about_that_finds_an_install_names_update() {
+    let (installer, _end) = FakeInstall::new();
+    let fetch = FakeFetch::release("0.4.0");
+    let mut ui = window(Some(Updates { installer: Some(installer), ..by_hand(&fetch) }), SIZE);
+    assert_eq!(check_from_about(&mut ui), "dbee 0.4.0 is available: UPDATE installs it.");
+    assert_toast(&mut ui, false);
+    let (rect, ..) = button(&mut ui).unwrap_or_else(|| panic!("the button"));
+    assert_eq!(words_in(&ui, rect), ["UPDATE 0.3.0 → 0.4.0"]);
+}
+
+/// A check from About that finds nothing newer names this copy's version as up to date, and the
+/// button an earlier check showed goes.
+#[test]
+fn a_check_from_about_that_finds_nothing_newer_says_up_to_date() {
+    let fetch = FakeFetch::release("0.3.1");
+    let mut ui = window(Some(by_hand(&fetch)), SIZE);
+    ui.execute("app.checkForUpdates", json!({}));
+    ui.until("the button", |ui| button(ui).is_some());
+    fetch.answers(Ok(manifest("0.3.0")));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.3.0 is up to date.");
+    assert_toast(&mut ui, false);
+    assert!(button(&mut ui).is_none(), "the offer is gone");
+}
+
+/// The same answer again shows the one toast and starts its time again: a second check that
+/// answers near the end of the first toast's time keeps the toast shown past that end, for a
+/// whole toast's time.
+#[test]
+fn the_same_answer_again_starts_the_toasts_time_again() {
+    /// How long a result's toast shows, on egui's clock.
+    const SHOWS: f64 = 4.0;
+    let words = "dbee 0.3.1 is available: DOWNLOAD opens its page.";
+    let (fetch, gate) = FakeFetch::gated("0.3.1");
+    let mut ui = Ui::window(Setup { size: SIZE, updates: Some(by_hand(&fetch)), step: Some(0.05), ..Setup::default() });
+    gate.send(()).unwrap();
+    open_about(&mut ui);
+    ui.click("menu-app.checkForUpdates");
+    // The frame that first draws the toast starts its time.
+    ui.until("the first answer's toast", |ui| ui.harness.state().tags().rect("notice").is_some());
+    let first_end = ui.clock() + SHOWS;
+    // The second check waits at the gate while the toast's time runs on to near its end.
+    open_about(&mut ui);
+    ui.click("menu-app.checkForUpdates");
+    while ui.clock() < first_end - 0.5 {
+        ui.frame();
+    }
+    assert_eq!(ui.value("notice"), words);
+    // Its answer comes in with egui's clock standing still, however long the job takes.
+    let answered = ui.clock();
+    ui.harness.input_mut().time = Some(answered);
+    gate.send(()).unwrap();
+    ui.until("the second answer", |ui| !ui.harness.state().session().running("app.checkForUpdates"));
+    ui.harness.input_mut().time = None;
+    while ui.clock() < first_end + 0.5 {
+        ui.frame();
+    }
+    assert_eq!(ui.value("notice"), words, "shown past the first answer's end");
+    assert!(ui.tag("notice-2").is_none(), "one toast");
+    while ui.clock() < answered + SHOWS + 0.5 {
+        ui.frame();
+    }
+    assert!(ui.tag("notice").is_none(), "gone a toast's time after the second answer");
+}
+
+/// A check from About that finds a newer release while an install runs names the release alone:
+/// the button keeps showing the install.
+#[test]
+fn a_check_from_about_during_an_install_names_the_release_and_leaves_the_button() {
+    let (installer, end) = FakeInstall::new();
+    let fetch = FakeFetch::release("0.4.0");
+    let mut ui = window(Some(Updates { installer: Some(installer), ..by_hand(&fetch) }), SIZE);
+    ui.execute("app.checkForUpdates", json!({}));
+    ui.until("the button", |ui| button(ui).is_some());
+    ui.click("update-button");
+    ui.until("the percent", |ui| button(ui).is_some_and(|(_, value, _)| value["label"] == "Updating 42%"));
+    fetch.answers(Ok(manifest("0.4.1")));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.4.1 is available.");
+    assert_toast(&mut ui, false);
+    assert_eq!(button(&mut ui).unwrap_or_else(|| panic!("the button")).1["label"], "Updating 42%", "the button stays as it is");
+    end.send(Ok(())).unwrap();
+}
+
+/// A check from About that fails says why in a failure toast and leaves the offer an earlier check
+/// found. A check over the control channel answers its caller and shows nothing.
+#[test]
+fn a_failed_check_from_about_says_why_and_keeps_the_offer() {
+    let fetch = FakeFetch::release("0.3.1");
+    let mut ui = window(Some(by_hand(&fetch)), SIZE);
+    assert_eq!(ui.execute("app.checkForUpdates", json!({}))["available"], true);
+    ui.until("the button", |ui| button(ui).is_some());
+    ui.frame();
+    assert!(ui.tag("notice").is_none(), "the control channel's check says nothing in the window");
+    fetch.answers(Err(UpdateError::Fetch("it took too long".into())));
+    assert_eq!(check_from_about(&mut ui), "The update check could not reach the releases: it took too long.");
+    assert_toast(&mut ui, true);
+    assert_eq!(
+        button(&mut ui).unwrap_or_else(|| panic!("the button")).1,
+        json!({ "state": "download", "label": "Download 0.3.1" }),
+        "the offer stays"
+    );
+}
+
+/// While a check runs the entry is off, with the engine's reason on hover, and nothing is said
+/// until the answer comes; then the entry is on again.
+#[test]
+fn check_for_updates_is_off_while_a_check_runs() {
+    let (fetch, gate) = FakeFetch::gated("0.3.1");
+    let mut ui = window(Some(by_hand(&fetch)), SIZE);
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (true, json!(null)));
+    ui.click("menu-app.checkForUpdates");
+    ui.frame();
+    assert!(ui.tag("menu-app.checkForUpdates").is_none(), "the menu closes on the click");
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (false, json!("an update check is running")));
+    ui.rest(ui.drawn("menu-app.checkForUpdates").center());
+    assert!(ui.texts().iter().any(|(_, g)| g.text() == "an update check is running"), "the reason on hover");
+    assert!(ui.tag("notice").is_none(), "nothing is said meanwhile");
+    ui.key("Escape");
+    ui.frame();
+    gate.send(()).unwrap();
+    ui.until("the answer", |ui| ui.tag("notice").is_some());
+    assert_eq!(ui.value("notice"), "dbee 0.3.1 is available: DOWNLOAD opens its page.");
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (true, json!(null)), "on again once the answer is in");
+}
+
+/// The automatic check switches the entry off too while it runs, with the same reason.
+#[test]
+fn check_for_updates_is_off_while_the_automatic_check_runs() {
+    let (fetch, gate) = FakeFetch::gated("0.3.0");
+    let mut ui = window(Some(Updates { fetch: fetch.clone(), ..updates("0.3.0") }), SIZE);
+    ui.until("the automatic check", |ui| ui.harness.state().session().running("app.checkForUpdates"));
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (false, json!("an update check is running")));
+    ui.key("Escape");
+    ui.frame();
+    gate.send(()).unwrap();
+    ui.until("the answer", |ui| !ui.harness.state().session().running("app.checkForUpdates"));
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (true, json!(null)), "on again once the answer is in");
 }
