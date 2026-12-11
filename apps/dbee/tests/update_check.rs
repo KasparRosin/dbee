@@ -133,19 +133,19 @@ fn every_start_of_the_real_app_checks_again() {
     let url = format!("http://127.0.0.1:{port}/latest");
     let env = [("DBEE_UPDATE_MANIFEST_URL", url.as_str()), ("DBEE_UPDATE_PRETEND_VERSION", "0.3.0")];
     let settings = home.home.join(".config").join("dbee");
-    let kept = settings.join("update-check.json");
+    let file = settings.join("update-check.json");
     for start in 1..=2 {
         if start == 2 {
             std::fs::create_dir_all(&settings).unwrap();
-            std::fs::write(&kept, "{}").unwrap();
+            std::fs::write(&file, "{}").unwrap();
         }
         let mut app = App::start_with_env(&root, &home.home, SHOTS, &env);
-        assert!(!kept.exists(), "start {start}: there is no update-check.json");
+        assert!(!file.exists(), "start {start}: there is no update-check.json");
         app.until("the update button", |app| app.tag("update-button").is_some());
         assert_eq!(heard.lock().unwrap().len(), start, "start {start}: one request at each start");
         app.quit();
     }
-    assert!(!kept.exists());
+    assert!(!file.exists());
 }
 
 /// The click's own path, which the memory clipboard keeps the test above out of: with the system

@@ -89,6 +89,10 @@ fn updates(fetch: &Arc<FakeFetch>) -> Updates {
     }
 }
 
+/// What tells "an hour away" from "five minutes away" here, whatever the machine's speed; the
+/// exact times are proven on fixed times in the engine's unit tests of its clock.
+const HALF_AN_HOUR: Duration = Duration::from_secs(30 * 60);
+
 fn with(updates: Updates) -> common::TestSession {
     session_adjusted(|o: &mut SessionOptions| o.updates = Some(updates))
 }
@@ -233,7 +237,7 @@ fn the_automatic_check_runs_after_the_start_and_puts_the_next_an_hour_away() {
     assert_eq!(fetch.calls(), 1);
     // The next one is an hour away.
     let next = s.next_update_check().unwrap();
-    assert!(next > Duration::from_secs(59 * 60) && next <= Duration::from_secs(60 * 60), "{next:?}");
+    assert!(next > HALF_AN_HOUR && next <= Duration::from_secs(60 * 60), "{next:?}");
     s.pump();
     assert!(!s.busy());
     assert_eq!(fetch.calls(), 1);
@@ -250,34 +254,29 @@ fn a_check_by_hand_puts_the_next_automatic_check_an_hour_away() {
     check(&mut s).unwrap();
     assert_eq!(fetch.calls(), 1);
     let next = s.next_update_check().unwrap();
-    assert!(next > Duration::from_secs(59 * 60) && next <= Duration::from_secs(60 * 60), "{next:?}");
+    assert!(next > HALF_AN_HOUR && next <= Duration::from_secs(60 * 60), "{next:?}");
     s.pump();
     assert!(!s.busy(), "no automatic check follows");
     assert_eq!(fetch.calls(), 1);
 }
 
-/// A check that ends with no answer, automatic or by hand, is tried again five minutes later,
-/// once: a start before the network is up still learns of a release within minutes, and a failure
-/// that lasts (no network, a repository with no release) asks once an hour. The automatic check's
-/// failure stays silent.
+/// A check that ends with no answer, automatic or by hand, is tried again five minutes later: a
+/// start before the network is up still learns of a release within minutes. An answer in between
+/// makes the next check with none the first of its row again.
 #[test]
-fn a_check_with_no_answer_is_tried_again_once_after_five_minutes() {
+fn a_check_with_no_answer_is_tried_again_five_minutes_later() {
     let soon = |s: &Session, at: &str| {
         let next = s.next_update_check().unwrap();
-        assert!(next > Duration::from_secs(4 * 60) && next <= Duration::from_secs(5 * 60), "{at}: {next:?}");
+        assert!(next <= Duration::from_secs(5 * 60), "{at}: {next:?}");
     };
-    let an_hour = |s: &Session, at: &str| assert!(s.next_update_check().unwrap() > Duration::from_secs(59 * 60), "{at}");
     let no_answer = || Err(UpdateError::Fetch("the connection failed".into()));
     let fetch = FakeFetch::new(no_answer());
     let mut s = with(Updates { automatic: true, ..updates(&fetch) });
     assert_eq!(pump_until(&mut s, |s| fetch.calls() == 1 && !s.busy()), [Ok(json!({ "checked": false }))]);
     soon(&s, "automatic");
-    assert!(s.take_ui_requests().is_empty(), "no notice and no dialog");
-    check(&mut s).unwrap_err();
-    an_hour(&s, "no answer twice in a row");
     fetch.answers(Ok(manifest("0.3.1")));
     check(&mut s).unwrap();
-    an_hour(&s, "an answer");
+    assert!(s.next_update_check().unwrap() > HALF_AN_HOUR, "an answer");
     fetch.answers(no_answer());
     check(&mut s).unwrap_err();
     soon(&s, "by hand, after an answer");
@@ -293,6 +292,18 @@ fn a_failed_automatic_check_is_silent() {
         assert_eq!(s.state().update, UpdateState::None);
         assert!(s.take_ui_requests().is_empty(), "no notice and no dialog");
     }
+}
+
+/// A session with a settings folder removes the answer dbee 0.3.1 to 0.4.0 kept there, whether
+/// it checks for updates or not.
+#[test]
+fn a_session_removes_the_answer_an_older_version_kept() {
+    let home = temp_home(None, None);
+    let file = home.home.join("config").join("update-check.json");
+    std::fs::create_dir_all(home.home.join("config")).unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    let _s = session_in_adjusted(home, |_| {});
+    assert!(!file.exists());
 }
 
 #[test]

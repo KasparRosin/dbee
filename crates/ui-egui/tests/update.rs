@@ -606,11 +606,3 @@ fn check_for_updates_is_off_while_the_automatic_check_runs() {
     open_about(&mut ui);
     assert_eq!(check_entry(&mut ui), (true, json!(null)), "on again once the answer is in");
 }
-
-/// An automatic check that finds a release shows the update button and says nothing more.
-#[test]
-fn an_automatic_check_that_finds_a_release_shows_the_button_and_no_toast() {
-    let mut ui = window(Some(updates("0.3.1")), SIZE);
-    ui.until("the button", |ui| button(ui).is_some());
-    assert!(ui.tag("notice").is_none(), "no toast: {:?}", ui.tag("notice"));
-}

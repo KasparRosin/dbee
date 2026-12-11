@@ -404,6 +404,10 @@ mod tests {
         remove_update_check_file(&dir).unwrap();
         assert!(!dir.join(UPDATE_CHECK_FILE).exists());
         assert_eq!(load_theme(Some(&dir)), ThemeChoice::Dark, "the settings stay");
+        // A folder of that name is not a file dbee wrote: it stays, and the caller hears of it.
+        std::fs::create_dir(dir.join(UPDATE_CHECK_FILE)).unwrap();
+        assert!(remove_update_check_file(&dir).is_err());
+        assert!(dir.join(UPDATE_CHECK_FILE).is_dir());
     }
 
     #[test]
