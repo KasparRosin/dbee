@@ -860,17 +860,19 @@ pub(crate) fn line_job(ui: &egui::Ui, mut job: LayoutJob, width: f32) -> std::sy
 /// The row menu's and File > Connect's reason while a test or connect runs.
 pub(crate) const BUSY_CONNECT: &str = "Connect: not now, a test or connect is running";
 
-/// The version bar along the window's bottom: `dbee <version>` in `label` caps, 12 in, on `card`
+/// The running version as the version bar and About name it.
+pub(crate) const VERSION_WORDS: &str = concat!("dbee ", env!("CARGO_PKG_VERSION"));
+
+/// The version bar along the window's bottom: [`VERSION_WORDS`] in `label` caps, 12 in, on `card`
 /// with a 1 px `line` along its top. Tagged `conn-version` (the whole bar) with the words as written.
 fn version_bar(ui: &mut egui::Ui, t: &theme::Tokens, tags: &mut Tags) {
     let (bar, r) = ui.allocate_exact_size(vec2(ui.available_width(), SLIM_BAR_H), Sense::hover());
     let p = ui.painter();
     p.rect_filled(bar, CornerRadius::ZERO, t.card);
     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width(), BAR_LINE)), CornerRadius::ZERO, t.line);
-    let words = format!("dbee {}", env!("CARGO_PKG_VERSION"));
     let centre = pos2(bar.left() + INSET, bar.center().y + BAR_LINE / 2.0);
-    Text::Label.paint(p, centre, egui::Align2::LEFT_CENTER, &words, t.text_muted);
-    tags.tag_value("conn-version", &r, words);
+    Text::Label.paint(p, centre, egui::Align2::LEFT_CENTER, VERSION_WORDS, t.text_muted);
+    tags.tag_value("conn-version", &r, VERSION_WORDS);
 }
 
 /// The sidebar ([`SIDEBAR_W`], resizable as the workspace's): `+ NEW CONNECTION` in a bar row,

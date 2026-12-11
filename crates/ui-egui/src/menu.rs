@@ -4,12 +4,12 @@
 //! submenu. About lists Check for Updates under the running version (`dbee <version>`), a heading
 //! in `label` capitals that takes no focus; the entry is off while any check runs, the automatic
 //! one too, with the engine's reason ([`CHECK_RUNNING`]). Edit lists its commands in groups, a
-//! line between each: Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…,
-//! Export Tables…, Import into Table…, Import as New Table… | Export Database…, Import
-//! Database… | Quick Search; a group with none of its commands registered leaves no line. The
-//! export and import entries say why they are off in plain sentences, Export Table… and Import
-//! into Table… are off without a table tab, and Export Tables… without a schema or a table
-//! selected in the tree ([`crate::transfers::file_menu`]).
+//! line between each: Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab,
+//! Close Tab | Connect, Disconnect | Export Table…, Export Tables…, Import into Table…, Import as
+//! New Table… | Export Database…, Import Database… | Quick Search; a group with none of its
+//! commands registered leaves no line. The export and import entries say why they are off in
+//! plain sentences, Export Table… and Import into Table… are off without a table tab, and Export
+//! Tables… without a schema or a table selected in the tree ([`crate::transfers::file_menu`]).
 //!
 //! An entry shows its label and its shortcut's keys, and is enabled as the command is now;
 //! hovering a disabled entry shows why. A menu with a chosen entry (View > Theme) marks it in a
@@ -39,6 +39,7 @@ use crate::automation::Tags;
 use crate::components::menu::{self, Item};
 use crate::components::tooltip::Hint;
 use crate::components::update::{RETRY, UpdateButton};
+use crate::connections::VERSION_WORDS;
 use crate::shortcuts::SHORTCUTS;
 
 /// The top menus that come first, in this order: About last, so that a later top menu never lands
@@ -210,12 +211,9 @@ fn rows<'a>(commands: &'a [CommandInfo], path: &[&str]) -> Vec<Row<'a>> {
 /// The entries under menu `path` ([`rows`]); About's under the running version, a heading.
 fn entries(ui: &mut egui::Ui, commands: &[CommandInfo], path: &[&str], checked: &str, tags: &mut Tags, chosen: &mut Option<&'static str>) {
     if path == ["About"] {
-        // Nothing else in the window names the version once a connection is open, and a check's
-        // answer is measured against it.
-        let words = format!("dbee {}", env!("CARGO_PKG_VERSION"));
-        let r = menu::heading(ui, &words);
+        let r = menu::heading(ui, VERSION_WORDS);
         // A menu's first frame is a sizing pass, which reads every widget as disabled.
-        tags.tag_value_as("menu-About-version", &r, words, true);
+        tags.tag_value_as("menu-About-version", &r, VERSION_WORDS, true);
     }
     // A menu holding the chosen entry is a menu of choices: each entry has the mark's column.
     let choices = commands.iter().any(|c| c.menu == path && c.id == checked);

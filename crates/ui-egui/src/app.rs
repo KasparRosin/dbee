@@ -1209,7 +1209,6 @@ impl DbeeApp {
         {
             if answer["checked"] == true {
                 let words = self.checked_words(answer);
-                // The same answer again says so again.
                 self.notice_again(Kind::Success, words);
             }
             return;
