@@ -223,7 +223,7 @@ fn pump_until(s: &mut Session, done: impl Fn(&Session) -> bool) -> Vec<Result<se
 
 /// A copy left open learns of a release within the hour it is published.
 #[test]
-fn the_automatic_check_runs_after_the_start_and_again_an_hour_later() {
+fn the_automatic_check_runs_after_the_start_and_puts_the_next_an_hour_away() {
     let fetch = FakeFetch::release("0.3.1");
     let mut s = with(Updates { automatic: true, ..updates(&fetch) });
     assert_eq!(s.inspect()["update"]["checks"], "automatic");
