@@ -569,3 +569,27 @@ fn check_for_updates_is_off_while_a_check_runs() {
     open_about(&mut ui);
     assert_eq!(check_entry(&mut ui), (true, json!(null)), "on again once the answer is in");
 }
+
+/// The automatic check switches the entry off too while it runs, with the same reason.
+#[test]
+fn check_for_updates_is_off_while_the_automatic_check_runs() {
+    let (fetch, gate) = FakeFetch::gated("0.3.0");
+    let mut ui = window(Some(Updates { fetch: fetch.clone(), ..updates("0.3.0") }), SIZE);
+    ui.until("the automatic check", |ui| ui.harness.state().session().running("app.checkForUpdates"));
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (false, json!("an update check is running")));
+    ui.key("Escape");
+    ui.frame();
+    gate.send(()).unwrap();
+    ui.until("the answer", |ui| !ui.harness.state().session().running("app.checkForUpdates"));
+    open_about(&mut ui);
+    assert_eq!(check_entry(&mut ui), (true, json!(null)), "on again once the answer is in");
+}
+
+/// An automatic check that finds a release shows the update button and says nothing more.
+#[test]
+fn an_automatic_check_that_finds_a_release_shows_the_button_and_no_toast() {
+    let mut ui = window(Some(updates("0.3.1")), SIZE);
+    ui.until("the button", |ui| button(ui).is_some());
+    assert!(ui.tag("notice").is_none(), "no toast: {:?}", ui.tag("notice"));
+}
