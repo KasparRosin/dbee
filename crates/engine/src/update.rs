@@ -7,7 +7,8 @@
 //!
 //! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
 //! check that starts, automatic or by hand, while the session lasts, and five minutes after one
-//! that ends with no answer. A session starts with no offer: the button shows once its first check
+//! that ends with no answer; after a sleep, as soon as the wall clock says an hour has passed since
+//! the last check started. A session starts with no offer: the button shows once its first check
 //! has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
@@ -17,7 +18,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dbee_update::{Action, Fetch, Install, InstallKind, Manifest, Offer, Platform, Progress, Repo, Version};
 use serde_json::json;
@@ -37,6 +38,50 @@ const RECHECK: Duration = Duration::from_secs(60 * 60);
 /// How long after a check that ended with no answer the next automatic one runs: a start before
 /// the network was up still learns of a release within minutes.
 const RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// When the automatic check is due. Its times count on the monotonic clock from the session's
+/// start, which on Linux and macOS stands still while the machine sleeps; so the wall-clock time
+/// at which the last check started is kept too, and once that is [`RECHECK`] or more ago the
+/// check is due whatever the monotonic clock says.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    /// The session's start on the monotonic clock.
+    origin: Instant,
+    /// How long after `origin` the next automatic check is due.
+    due: Duration,
+    /// When the last check started on the wall clock; `None` before the first.
+    started: Option<SystemTime>,
+}
+
+impl Clock {
+    /// The clock of a session that starts at `now`: the first check is `first_check` away.
+    fn new(now: Instant, first_check: Duration) -> Clock {
+        Clock { origin: now, due: first_check, started: None }
+    }
+
+    /// A check, automatic or by hand, started at `now` (`wall` on the wall clock): the next
+    /// automatic one is [`RECHECK`] away.
+    fn start(&mut self, now: Instant, wall: SystemTime) {
+        self.due = self.since_origin(now).saturating_add(RECHECK);
+        self.started = Some(wall);
+    }
+
+    /// A check ended at `now` with no answer: the next automatic one is [`RETRY`] away.
+    fn failed(&mut self, now: Instant) {
+        self.due = self.since_origin(now).saturating_add(RETRY);
+    }
+
+    /// How long from `now` (`wall` on the wall clock) until the automatic check is due; zero once
+    /// it is. A wall clock that is earlier than the last start (it was set back) makes nothing due.
+    fn wait(&self, now: Instant, wall: SystemTime) -> Duration {
+        let due_by_wall = self.started.and_then(|started| wall.duration_since(started).ok()).is_some_and(|ago| ago >= RECHECK);
+        if due_by_wall { Duration::ZERO } else { self.due.saturating_sub(self.since_origin(now)) }
+    }
+
+    fn since_origin(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.origin)
+    }
+}
 
 /// The progress cell's value while an install has no percent to show.
 const NO_PERCENT: u16 = u16::MAX;
@@ -125,16 +170,9 @@ pub(crate) fn action_json(action: &Action) -> Json {
 /// progress.
 pub(crate) struct Updater {
     pub(crate) options: Updates,
-    /// When the next automatic check runs.
-    due: Instant,
+    clock: Clock,
     /// The running install's percent, or [`NO_PERCENT`].
     progress: Arc<AtomicU16>,
-}
-
-/// `now + wait`, or `now` when that cannot be told.
-fn after(wait: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(wait).unwrap_or(now)
 }
 
 impl Updater {
@@ -145,8 +183,8 @@ impl Updater {
         if let Some(dir) = config_dir {
             remove_old_answer(dir);
         }
-        let due = after(options.first_check);
-        Updater { options, due, progress: Arc::new(AtomicU16::new(NO_PERCENT)) }
+        let clock = Clock::new(Instant::now(), options.first_check);
+        Updater { options, clock, progress: Arc::new(AtomicU16::new(NO_PERCENT)) }
     }
 }
 
@@ -187,11 +225,11 @@ impl Session {
         self.update_check_enabled && self.updates.as_ref().is_some_and(|u| u.options.automatic)
     }
 
-    /// How long until the next automatic check, for a window that sleeps meanwhile; `None` while
-    /// none is coming.
+    /// How long until the next automatic check, for a window that sleeps meanwhile; zero once it
+    /// is due, and `None` while none is coming.
     pub fn next_update_check(&self) -> Option<Duration> {
         let updater = self.updates.as_ref().filter(|_| self.update_check_automatic())?;
-        Some(updater.due.saturating_duration_since(Instant::now()))
+        Some(updater.clock.wait(Instant::now(), SystemTime::now()))
     }
 
     /// The update as `document.inspect` shows it.
@@ -221,20 +259,17 @@ impl Session {
     /// Starts the automatic check once it is due, from [`Session::pump`]. Its failure is silent:
     /// a line in the debug log, and the state stays as it was.
     pub(crate) fn update_tick(&mut self) {
-        if !self.update_check_automatic() || self.jobs.is_running_label(CHECK) {
-            return;
+        // The window's wait ends on the same answer, so a frame that wakes for it starts it.
+        if self.next_update_check() == Some(Duration::ZERO) && !self.jobs.is_running_label(CHECK) {
+            self.start_update_check(true);
         }
-        let Some(updater) = self.updates.as_ref() else { return };
-        if Instant::now() < updater.due {
-            return;
-        }
-        self.start_update_check(true);
     }
 
-    /// Schedules the first automatic check anew, after the settings turned the check on.
+    /// Starts the automatic check's clock afresh, as at a start, after the settings turned the
+    /// check on.
     pub(crate) fn update_check_soon(&mut self) {
         if let Some(updater) = self.updates.as_mut() {
-            updater.due = after(updater.options.first_check);
+            updater.clock = Clock::new(Instant::now(), updater.options.first_check);
         }
     }
 
@@ -243,7 +278,7 @@ impl Session {
     /// [`RECHECK`] away. `None` when this run does not check.
     pub(crate) fn start_update_check(&mut self, automatic: bool) -> Option<JobId> {
         let updater = self.updates.as_mut()?;
-        updater.due = after(RECHECK);
+        updater.clock.start(Instant::now(), SystemTime::now());
         let fetch = Arc::clone(&updater.options.fetch);
         let fut = async move {
             let read = tokio::task::spawn_blocking(move || Manifest::parse(&fetch.manifest()?).map(|m| m.version)).await;
@@ -268,7 +303,7 @@ impl Session {
             Ok(latest) => latest,
             Err(e) => {
                 if let Some(updater) = self.updates.as_mut() {
-                    updater.due = after(RETRY);
+                    updater.clock.failed(Instant::now());
                 }
                 if !automatic {
                     return Err(e);
@@ -335,6 +370,64 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// A start on both clocks: the monotonic clock's now and a fixed wall-clock time.
+    fn start() -> (Instant, SystemTime) {
+        (Instant::now(), SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+    }
+
+    #[test]
+    fn the_first_check_is_due_first_check_after_the_start() {
+        let (t0, w0) = start();
+        let clock = Clock::new(t0, 5 * SECOND);
+        assert_eq!(clock.wait(t0, w0), 5 * SECOND);
+        assert_eq!(clock.wait(t0 + 2 * SECOND, w0 + 2 * SECOND), 3 * SECOND);
+        assert_eq!(clock.wait(t0 + 5 * SECOND, w0 + 5 * SECOND), Duration::ZERO);
+        // Before any check started, the wall clock makes nothing due.
+        assert_eq!(clock.wait(t0, w0 + 2 * RECHECK), 5 * SECOND);
+    }
+
+    /// A check by hand a second after the start, before the first automatic one was due.
+    #[test]
+    fn any_check_that_starts_puts_the_next_an_hour_away() {
+        let (t0, w0) = start();
+        let mut clock = Clock::new(t0, 5 * SECOND);
+        clock.start(t0 + SECOND, w0 + SECOND);
+        assert_eq!(clock.wait(t0 + SECOND, w0 + SECOND), RECHECK);
+        assert_eq!(clock.wait(t0 + SECOND + RECHECK - MINUTE, w0 + SECOND + RECHECK - MINUTE), MINUTE);
+        assert_eq!(clock.wait(t0 + SECOND + RECHECK, w0 + SECOND + RECHECK), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_check_with_no_answer_puts_the_next_five_minutes_away() {
+        let (t0, w0) = start();
+        let mut clock = Clock::new(t0, 5 * SECOND);
+        clock.start(t0 + 5 * SECOND, w0 + 5 * SECOND);
+        clock.failed(t0 + 20 * SECOND);
+        assert_eq!(clock.wait(t0 + 20 * SECOND, w0 + 20 * SECOND), RETRY);
+        assert_eq!(clock.wait(t0 + 20 * SECOND + RETRY, w0 + 20 * SECOND + RETRY), Duration::ZERO);
+    }
+
+    /// The machine slept: the monotonic clock counted ten minutes of the hour since the last
+    /// check started, the wall clock all of it.
+    #[test]
+    fn an_hour_on_the_wall_clock_makes_the_check_due() {
+        let (t0, w0) = start();
+        let mut clock = Clock::new(t0, 5 * SECOND);
+        clock.start(t0, w0);
+        let t = t0 + 10 * MINUTE;
+        assert_eq!(clock.wait(t, w0 + RECHECK), Duration::ZERO, "an hour of wall time");
+        assert_eq!(clock.wait(t, w0 + RECHECK - SECOND), 50 * MINUTE, "not before");
+        // A wall clock set back makes nothing due; the monotonic clock still counts.
+        assert_eq!(clock.wait(t, w0 - RECHECK), 50 * MINUTE, "set back");
+        assert_eq!(clock.wait(t0 + RECHECK, w0 - RECHECK), Duration::ZERO);
+        // The check that starts then counts both clocks from itself.
+        clock.start(t, w0 + RECHECK);
+        assert_eq!(clock.wait(t, w0 + RECHECK), RECHECK);
+    }
 
     /// Only the old answer goes; a folder or a file that is not there, and a file that cannot be
     /// removed, are nothing to fail on.
