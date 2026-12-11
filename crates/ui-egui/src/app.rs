@@ -1819,6 +1819,26 @@ mod tests {
         assert_eq!(app.view.notices.len(), 2);
     }
 
+    /// A page whose address is not a plain one is not opened: a notice says so without the
+    /// address, the browser is handed nothing and nothing is copied.
+    #[test]
+    fn a_page_whose_address_is_not_a_plain_one_is_not_opened() {
+        let home = temp_home(None, None);
+        let session = Session::new(SessionOptions { config_dir: Some(home.home.join("config")), ..SessionOptions::default() }).unwrap();
+        let handed: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let keep = Arc::clone(&handed);
+        let mut app = DbeeApp::new(session, None).with_browser(Arc::new(move |url, _| {
+            keep.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }));
+        app.open_page(&egui::Context::default(), "https://github.com/KasparRosin/dbee/releases/tag/v0.3.1+a?b");
+        let shown: Vec<String> = app.view.notices.iter().map(|n| n.text.to_string()).collect();
+        assert_eq!(shown, ["The page did not open: its address is not one dbee hands to a browser."]);
+        assert!(handed.lock().unwrap().is_empty());
+        assert_eq!(app.opened_url(), None);
+        assert!(app.clipboard.is_empty(), "nothing is copied");
+    }
+
     /// A file picked for a screen that is not drawn while the answer comes (the import page with
     /// another tab in front) waits for that screen: the frames that do not take it leave it.
     #[test]

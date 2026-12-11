@@ -294,21 +294,6 @@ fn a_page_that_does_not_open_says_so() {
     assert!(ui.copied().is_none());
 }
 
-/// A release whose page has an address dbee hands no browser (a version with build metadata,
-/// which the manifest's reader lets through and no release of dbee's carries): the click says so,
-/// names no address and hands the browser nothing.
-#[test]
-fn a_page_whose_address_is_not_a_plain_one_is_not_opened() {
-    let mut ui = window(Some(updates("0.3.1+a-word-from-the-manifest")), SIZE);
-    ui.until("the button", |ui| button(ui).is_some());
-    ui.click("update-button");
-    ui.frame();
-    assert_eq!(ui.value("notice"), "The page did not open: its address is not one dbee hands to a browser.");
-    assert!(ui.opened.is_empty());
-    assert_eq!(ui.inspect()["openedUrl"], json!(null));
-    assert!(ui.copied().is_none());
-}
-
 #[test]
 fn an_install_shows_update_updating_and_restart() {
     let (installer, end) = FakeInstall::new();

@@ -149,8 +149,8 @@ fn every_install_kind_gets_the_download_while_there_is_no_install_step() {
 }
 
 #[test]
-fn the_same_an_older_or_a_pre_release_is_no_offer() {
-    for latest in ["0.3.0", "0.2.9", "0.4.0-rc.1"] {
+fn the_same_an_older_a_pre_release_or_one_with_build_metadata_is_no_offer() {
+    for latest in ["0.3.0", "0.2.9", "0.4.0-rc.1", "0.4.0+a-word-from-the-manifest"] {
         let fetch = FakeFetch::release(latest);
         let mut s = with(updates(&fetch));
         let answer = check(&mut s).unwrap();
