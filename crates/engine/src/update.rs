@@ -6,8 +6,8 @@
 //! session never checks, which is how tests, isolated runs and development builds run.
 //!
 //! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
-//! automatic check while the session lasts. A session starts with no offer: the button shows once
-//! its first check has answered.
+//! check that starts, automatic or by hand, while the session lasts. A session starts with no
+//! offer: the button shows once its first check has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
@@ -28,8 +28,9 @@ pub(crate) const CHECK: &str = "app.checkForUpdates";
 /// The command the update button runs, and the label of an install's job.
 pub(crate) const UPDATE: &str = "app.update";
 
-/// How long after an automatic check the next one runs while the session lasts: an hour, so a
-/// copy left open learns of a release within the hour it is published.
+/// How long after a check starts, automatic or by hand, the next automatic one runs while the
+/// session lasts: an hour, so a copy left open learns of a release within the hour it is
+/// published.
 const RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// The progress cell's value while an install has no percent to show.
@@ -218,11 +219,10 @@ impl Session {
         if !self.update_check_automatic() || self.jobs.is_running_label(CHECK) {
             return;
         }
-        let Some(updater) = self.updates.as_mut() else { return };
+        let Some(updater) = self.updates.as_ref() else { return };
         if Instant::now() < updater.due {
             return;
         }
-        updater.due = after(RECHECK);
         self.start_update_check(true);
     }
 
@@ -234,9 +234,11 @@ impl Session {
     }
 
     /// Starts a check as a job: the fetch and the parse on a blocking thread, then the answer
-    /// applied to the state. `None` when this run does not check.
+    /// applied to the state. Any check, automatic or by hand, puts the next automatic one
+    /// [`RECHECK`] away. `None` when this run does not check.
     pub(crate) fn start_update_check(&mut self, automatic: bool) -> Option<JobId> {
-        let updater = self.updates.as_ref()?;
+        let updater = self.updates.as_mut()?;
+        updater.due = after(RECHECK);
         let fetch = Arc::clone(&updater.options.fetch);
         let fut = async move {
             let read = tokio::task::spawn_blocking(move || Manifest::parse(&fetch.manifest()?).map(|m| m.version)).await;

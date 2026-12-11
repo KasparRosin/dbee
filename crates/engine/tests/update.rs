@@ -239,6 +239,23 @@ fn the_automatic_check_runs_after_the_start_and_again_an_hour_later() {
     assert_eq!(fetch.calls(), 1);
 }
 
+/// A check by hand puts the next automatic check an hour away, as an automatic one does, so a
+/// check from the menu just before the automatic one is due is not followed by a second request.
+#[test]
+fn a_check_by_hand_puts_the_next_automatic_check_an_hour_away() {
+    let fetch = FakeFetch::release("0.3.1");
+    let mut s = with(Updates { automatic: true, ..updates(&fetch) });
+    assert_eq!(s.next_update_check(), Some(Duration::ZERO), "the automatic check is due");
+    // Nothing pumps before the click: the check by hand is the first.
+    check(&mut s).unwrap();
+    assert_eq!(fetch.calls(), 1);
+    let next = s.next_update_check().unwrap();
+    assert!(next > Duration::from_secs(59 * 60) && next <= Duration::from_secs(60 * 60), "{next:?}");
+    s.pump();
+    assert!(!s.busy(), "no automatic check follows");
+    assert_eq!(fetch.calls(), 1);
+}
+
 #[test]
 fn a_failed_automatic_check_is_silent() {
     for answer in [Err(UpdateError::Fetch("the connection failed".into())), Ok(b"<html>".to_vec())] {
