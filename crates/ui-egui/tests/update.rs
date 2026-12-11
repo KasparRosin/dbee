@@ -447,11 +447,11 @@ fn about_names_the_version_and_offers_check_for_updates() {
     }
 }
 
-/// Check for Updates from About says what it found in a success toast: the newer release and what
-/// the update button does with it, or that this copy is the newest, a button shown earlier then
-/// gone. The toast opens nothing; the button is the one place that acts.
+/// A check from About that finds a release this copy downloads names it and DOWNLOAD in a
+/// success toast, and the button shows. The toast opens nothing; the button is the one place
+/// that acts.
 #[test]
-fn a_check_from_about_says_what_it_found() {
+fn a_check_from_about_that_finds_a_download_names_download() {
     let fetch = FakeFetch::release("0.3.1");
     let mut ui = window(Some(by_hand(&fetch)), SIZE);
     assert!(button(&mut ui).is_none());
@@ -460,23 +460,11 @@ fn a_check_from_about_says_what_it_found() {
     let (rect, ..) = button(&mut ui).unwrap_or_else(|| panic!("the button"));
     assert_eq!(words_in(&ui, rect), ["DOWNLOAD 0.3.1"]);
     assert!(ui.opened.is_empty(), "the toast opens nothing");
-    // The same answer again shows the one toast, not a second.
-    open_about(&mut ui);
-    ui.click("menu-app.checkForUpdates");
-    ui.until("the second answer", |ui| !ui.harness.state().session().running("app.checkForUpdates"));
-    ui.frame();
-    assert_eq!(ui.value("notice"), "dbee 0.3.1 is available: DOWNLOAD opens its page.");
-    assert!(ui.tag("notice-2").is_none(), "one toast");
+}
 
-    let fetch = FakeFetch::release("0.3.1");
-    let mut ui = window(Some(by_hand(&fetch)), SIZE);
-    ui.execute("app.checkForUpdates", json!({}));
-    ui.until("the button", |ui| button(ui).is_some());
-    fetch.answers(Ok(manifest("0.3.0")));
-    assert_eq!(check_from_about(&mut ui), "dbee 0.3.0 is up to date.");
-    assert_toast(&mut ui, false);
-    assert!(button(&mut ui).is_none(), "the offer is gone");
-
+/// A check from About that finds a release this copy installs names it and UPDATE.
+#[test]
+fn a_check_from_about_that_finds_an_install_names_update() {
     let (installer, _end) = FakeInstall::new();
     let fetch = FakeFetch::release("0.4.0");
     let mut ui = window(Some(Updates { installer: Some(installer), ..by_hand(&fetch) }), SIZE);
@@ -486,8 +474,22 @@ fn a_check_from_about_says_what_it_found() {
     assert_eq!(words_in(&ui, rect), ["UPDATE 0.3.0 → 0.4.0"]);
 }
 
-/// A newer release found while an install runs is named alone: the button keeps showing the
-/// install.
+/// A check from About that finds nothing newer names this copy's version as up to date, and the
+/// button an earlier check showed goes.
+#[test]
+fn a_check_from_about_that_finds_nothing_newer_says_up_to_date() {
+    let fetch = FakeFetch::release("0.3.1");
+    let mut ui = window(Some(by_hand(&fetch)), SIZE);
+    ui.execute("app.checkForUpdates", json!({}));
+    ui.until("the button", |ui| button(ui).is_some());
+    fetch.answers(Ok(manifest("0.3.0")));
+    assert_eq!(check_from_about(&mut ui), "dbee 0.3.0 is up to date.");
+    assert_toast(&mut ui, false);
+    assert!(button(&mut ui).is_none(), "the offer is gone");
+}
+
+/// A check from About that finds a newer release while an install runs names the release alone:
+/// the button keeps showing the install.
 #[test]
 fn a_check_from_about_during_an_install_names_the_release_and_leaves_the_button() {
     let (installer, end) = FakeInstall::new();

@@ -681,18 +681,22 @@ impl DbeeApp {
         })
     }
 
-    /// What a check started from the menu says of its `answer`, read from the update button the
-    /// answer left: the newer release and what the button does with it, the release alone while
-    /// the button shows an install, or that this copy is the newest. Whole sentences of their own,
-    /// not through [`sentence`], which would write `Dbee`.
+    /// What a check started from the menu says of its `answer`: that the release it names
+    /// (`latest`) is available, or that this copy (`current`) is up to date. The update button the
+    /// answer left only picks the clause after the colon: what the button does with the release,
+    /// none while it shows an install. Whole sentences of their own, not through [`sentence`],
+    /// which would write `Dbee`.
     fn checked_words(&self, answer: &Json) -> String {
         let version = |key: &str| answer[key].as_str().unwrap_or_default().to_owned();
-        match self.update_look() {
-            Some(UpdateLook::Update { to, .. }) => format!("dbee {to} is available: UPDATE installs it."),
-            Some(UpdateLook::Download { to }) => format!("dbee {to} is available: DOWNLOAD opens its page."),
-            Some(_) if answer["available"] == true => format!("dbee {} is available.", version("latest")),
-            _ => format!("dbee {} is up to date.", version("current")),
+        if answer["available"] != true {
+            return format!("dbee {} is up to date.", version("current"));
         }
+        let does = match self.update_look() {
+            Some(UpdateLook::Update { .. }) => ": UPDATE installs it",
+            Some(UpdateLook::Download { .. }) => ": DOWNLOAD opens its page",
+            _ => "",
+        };
+        format!("dbee {} is available{does}.", version("latest"))
     }
 
     /// A click on the update button or its RETRY: runs `app.update`, and opens the release's page
