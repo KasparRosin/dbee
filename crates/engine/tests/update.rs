@@ -256,26 +256,31 @@ fn a_check_by_hand_puts_the_next_automatic_check_an_hour_away() {
     assert_eq!(fetch.calls(), 1);
 }
 
-/// A check that ends with no answer, automatic or by hand, puts the next automatic check five
-/// minutes away: a start before the network is up still learns of a release within minutes. The
-/// automatic check's failure stays silent.
+/// A check that ends with no answer, automatic or by hand, is tried again five minutes later,
+/// once: a start before the network is up still learns of a release within minutes, and a failure
+/// that lasts (no network, a repository with no release) asks once an hour. The automatic check's
+/// failure stays silent.
 #[test]
-fn a_check_with_no_answer_puts_the_next_automatic_check_five_minutes_away() {
+fn a_check_with_no_answer_is_tried_again_once_after_five_minutes() {
     let soon = |s: &Session, at: &str| {
         let next = s.next_update_check().unwrap();
         assert!(next > Duration::from_secs(4 * 60) && next <= Duration::from_secs(5 * 60), "{at}: {next:?}");
     };
-    let fetch = FakeFetch::new(Err(UpdateError::Fetch("the connection failed".into())));
+    let an_hour = |s: &Session, at: &str| assert!(s.next_update_check().unwrap() > Duration::from_secs(59 * 60), "{at}");
+    let no_answer = || Err(UpdateError::Fetch("the connection failed".into()));
+    let fetch = FakeFetch::new(no_answer());
     let mut s = with(Updates { automatic: true, ..updates(&fetch) });
     assert_eq!(pump_until(&mut s, |s| fetch.calls() == 1 && !s.busy()), [Ok(json!({ "checked": false }))]);
     soon(&s, "automatic");
     assert!(s.take_ui_requests().is_empty(), "no notice and no dialog");
     check(&mut s).unwrap_err();
-    soon(&s, "by hand");
-    // An answer puts it an hour away again.
+    an_hour(&s, "no answer twice in a row");
     fetch.answers(Ok(manifest("0.3.1")));
     check(&mut s).unwrap();
-    assert!(s.next_update_check().unwrap() > Duration::from_secs(59 * 60));
+    an_hour(&s, "an answer");
+    fetch.answers(no_answer());
+    check(&mut s).unwrap_err();
+    soon(&s, "by hand, after an answer");
 }
 
 #[test]

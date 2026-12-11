@@ -34,8 +34,8 @@ pub(crate) const UPDATE: &str = "app.update";
 /// published.
 const RECHECK: Duration = Duration::from_secs(60 * 60);
 
-/// How long after a check that ended with no answer the next automatic one runs: a start before
-/// the network was up still learns of a release within minutes.
+/// How long after a check that ended with no answer the next automatic one runs, once: a start
+/// before the network was up still learns of a release within minutes.
 const RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// When the automatic check is due. Its times count on the monotonic clock from the session's
@@ -50,12 +50,16 @@ struct Clock {
     due: Duration,
     /// When the last check started on the wall clock; `None` before the first.
     started: Option<SystemTime>,
+    /// Whether a check has ended with no answer since the last one that had one: only the first
+    /// is tried again after [`RETRY`], so a failure that lasts (no network, a repository with no
+    /// release) asks once in [`RECHECK`].
+    unanswered: bool,
 }
 
 impl Clock {
     /// The clock of a session that starts at `now`: the first check is `first_check` away.
     fn new(now: Instant, first_check: Duration) -> Clock {
-        Clock { origin: now, due: first_check, started: None }
+        Clock { origin: now, due: first_check, started: None, unanswered: false }
     }
 
     /// A check, automatic or by hand, started at `now` (`wall` on the wall clock): the next
@@ -65,9 +69,18 @@ impl Clock {
         self.started = Some(wall);
     }
 
-    /// A check ended at `now` with no answer: the next automatic one is [`RETRY`] away.
+    /// A check ended at `now` with no answer: the next automatic one is [`RETRY`] away, or, when
+    /// the check before it had none either, stays [`RECHECK`] after this one's start.
     fn failed(&mut self, now: Instant) {
-        self.due = self.since_origin(now).saturating_add(RETRY);
+        if !self.unanswered {
+            self.due = self.since_origin(now).saturating_add(RETRY);
+        }
+        self.unanswered = true;
+    }
+
+    /// A check ended with an answer.
+    fn answered(&mut self) {
+        self.unanswered = false;
     }
 
     /// How long from `now` (`wall` on the wall clock) until the automatic check is due; zero once
@@ -277,8 +290,8 @@ impl Session {
 
     /// What a check's answer does: a newer release becomes the offer, anything else takes an
     /// offer away; an install that runs, is done or failed keeps the state. A check with no answer
-    /// puts the next automatic one [`RETRY`] away and leaves the state; an automatic check's
-    /// failure is no error.
+    /// leaves the state and is tried again [`RETRY`] later, the first of a row only
+    /// ([`Clock::failed`]); an automatic check's failure is no error.
     fn apply_update_check(&mut self, latest: Result<Version, EngineError>, automatic: bool) -> Result<Json, EngineError> {
         let latest = match latest {
             Ok(latest) => latest,
@@ -293,7 +306,8 @@ impl Session {
                 return Ok(json!({ "checked": false }));
             }
         };
-        let Some(updater) = self.updates.as_ref() else { return Ok(crate::cmd::ignored()) };
+        let Some(updater) = self.updates.as_mut() else { return Ok(crate::cmd::ignored()) };
+        updater.clock.answered();
         let found = offer(&updater.options, &latest);
         let current = updater.options.current.to_string();
         if matches!(self.state.update, UpdateState::None | UpdateState::Available(_)) {
@@ -383,13 +397,25 @@ mod tests {
     }
 
     #[test]
-    fn a_check_with_no_answer_puts_the_next_five_minutes_away() {
+    fn a_check_with_no_answer_is_tried_again_once_after_five_minutes() {
         let (t0, w0) = start();
         let mut clock = Clock::new(t0, 5 * SECOND);
         clock.start(t0 + 5 * SECOND, w0 + 5 * SECOND);
         clock.failed(t0 + 20 * SECOND);
         assert_eq!(clock.wait(t0 + 20 * SECOND, w0 + 20 * SECOND), RETRY);
-        assert_eq!(clock.wait(t0 + 20 * SECOND + RETRY, w0 + 20 * SECOND + RETRY), Duration::ZERO);
+        let (t1, w1) = (t0 + 20 * SECOND + RETRY, w0 + 20 * SECOND + RETRY);
+        assert_eq!(clock.wait(t1, w1), Duration::ZERO);
+        // The retry has no answer either: the next is an hour after its start.
+        clock.start(t1, w1);
+        clock.failed(t1 + 15 * SECOND);
+        assert_eq!(clock.wait(t1 + 15 * SECOND, w1 + 15 * SECOND), RECHECK - 15 * SECOND);
+        // An answer, and the next check with none is tried again soon.
+        let (t2, w2) = (t1 + RECHECK, w1 + RECHECK);
+        clock.start(t2, w2);
+        clock.answered();
+        clock.start(t2 + RECHECK, w2 + RECHECK);
+        clock.failed(t2 + RECHECK + SECOND);
+        assert_eq!(clock.wait(t2 + RECHECK + SECOND, w2 + RECHECK + SECOND), RETRY);
     }
 
     /// The machine slept: the monotonic clock counted ten minutes of the hour since the last
