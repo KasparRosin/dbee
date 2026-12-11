@@ -51,7 +51,7 @@ Unpack `dbee-<version>-freebsd-x86_64.tar.gz` and run `bin/dbee`.
 
 ## Updates
 
-dbee looks for a newer release by itself: a few seconds after every start, and then every hour while it is open, it asks GitHub for the newest release's checksum file. When a newer release is out, the right end of the menu bar reads `DOWNLOAD <version>`; a click opens that release's page in the browser, and you install it as you did the first time. In 0.3.1 and 0.3.2 the click does nothing: open the [Releases page](https://github.com/KasparRosin/dbee/releases) yourself. dbee does not install anything by itself. With no newer release nothing is shown there. 0.3.1 to 0.4.0 ask at a start unless they asked in the last six hours, then every 24 hours while open; earlier versions never ask; none has an About menu.
+dbee looks for a newer release by itself: a few seconds after every start, and then every hour while it is open, it asks GitHub for the newest release's checksum file. When a newer release is out, the right end of the menu bar reads `DOWNLOAD <version>`; a click opens that release's page in the browser, and you install it as you did the first time. In 0.3.1 and 0.3.2 the click does nothing: open the [Releases page](https://github.com/KasparRosin/dbee/releases) yourself. dbee does not install anything by itself. With no newer release nothing is shown there. 0.3.1 to 0.4.0 ask at a start unless they had an answer from the last six hours, then every 24 hours while open; earlier versions never ask; none has an About menu.
 
 To check by hand:
 
