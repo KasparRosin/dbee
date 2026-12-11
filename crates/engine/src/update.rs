@@ -6,11 +6,12 @@
 //! session never checks, which is how tests, isolated runs and development builds run.
 //!
 //! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
-//! check that starts, automatic or by hand, while the session lasts; five minutes after a check
-//! that ends with no answer, the first of a row only, which a check by hand in between does not
-//! put off; after a sleep, once the wall clock says an hour has passed since the last check
-//! started ([`Clock`]). A session starts with no offer: the button shows once its first check has
-//! answered.
+//! check that starts, while the session lasts; five minutes after a check that ends with no
+//! answer, the first of a row only. A check by hand while checks go unanswered leaves the next
+//! automatic one where it is. After a sleep the check is due once an hour of wall-clock time has
+//! passed since the last check started, though not within five minutes of that start on the
+//! monotonic clock. [`Clock`] holds these rules. A session starts with no offer: the button shows
+//! once its first check has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
