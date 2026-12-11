@@ -6,10 +6,10 @@
 //! session never checks, which is how tests, isolated runs and development builds run.
 //!
 //! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
-//! check that starts, automatic or by hand, while the session lasts, and five minutes after one
-//! that ends with no answer; after a sleep, as soon as the wall clock says an hour has passed since
-//! the last check started. A session starts with no offer: the button shows once its first check
-//! has answered.
+//! check that starts, automatic or by hand, while the session lasts; five minutes after a check
+//! that ends with no answer, the first of a row only; after a sleep, once the wall clock says an
+//! hour has passed since the last check started ([`Clock`]). A session starts with no offer: the
+//! button shows once its first check has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
@@ -38,18 +38,17 @@ const RECHECK: Duration = Duration::from_secs(60 * 60);
 /// before the network was up still learns of a release within minutes.
 const RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// When the automatic check is due. Its times count on the monotonic clock from the session's
+/// When the automatic check is due. Its times count on the monotonic clock from this clock's
 /// start, which on Linux and macOS stands still while the machine sleeps; so the wall-clock time
 /// at which the last check started is kept too, and once that is [`RECHECK`] or more ago the
 /// check is due whatever the monotonic clock says.
-#[derive(Clone, Copy, Debug)]
 struct Clock {
-    /// The session's start on the monotonic clock.
+    /// When this clock started, on the monotonic clock.
     origin: Instant,
     /// How long after `origin` the next automatic check is due.
     due: Duration,
-    /// When the last check started on the wall clock; `None` before the first.
-    started: Option<SystemTime>,
+    /// When the last check started, after `origin` and on the wall clock; `None` before the first.
+    started: Option<(Duration, SystemTime)>,
     /// Whether a check has ended with no answer since the last one that had one: only the first
     /// is tried again after [`RETRY`], so a failure that lasts (no network, a repository with no
     /// release) asks once in [`RECHECK`].
@@ -57,16 +56,20 @@ struct Clock {
 }
 
 impl Clock {
-    /// The clock of a session that starts at `now`: the first check is `first_check` away.
+    /// A clock that starts at `now`: the first check is `first_check` away.
     fn new(now: Instant, first_check: Duration) -> Clock {
         Clock { origin: now, due: first_check, started: None, unanswered: false }
     }
 
     /// A check, automatic or by hand, started at `now` (`wall` on the wall clock): the next
-    /// automatic one is [`RECHECK`] away.
+    /// automatic one is [`RECHECK`] away, unless a retry still waits ([`Clock::failed`]), which a
+    /// check by hand leaves where it is.
     fn start(&mut self, now: Instant, wall: SystemTime) {
-        self.due = self.since_origin(now).saturating_add(RECHECK);
-        self.started = Some(wall);
+        let at = self.since_origin(now);
+        if !(self.unanswered && self.due > at) {
+            self.due = at.saturating_add(RECHECK);
+        }
+        self.started = Some((at, wall));
     }
 
     /// A check ended at `now` with no answer: the next automatic one is [`RETRY`] away, or, when
@@ -78,16 +81,27 @@ impl Clock {
         self.unanswered = true;
     }
 
-    /// A check ended with an answer.
+    /// A check ended with an answer: the next automatic one is [`RECHECK`] after its start.
     fn answered(&mut self) {
         self.unanswered = false;
+        if let Some((at, _)) = self.started {
+            self.due = at.saturating_add(RECHECK);
+        }
     }
 
     /// How long from `now` (`wall` on the wall clock) until the automatic check is due; zero once
-    /// it is. A wall clock that is earlier than the last start (it was set back) makes nothing due.
+    /// it is. By the wall clock it is due [`RECHECK`] after the last check started, though not
+    /// within [`RETRY`] of that start on the monotonic clock: a wall clock stepped forward again
+    /// and again starts no checks back to back. A wall clock earlier than the last start (it was
+    /// set back) makes nothing due.
     fn wait(&self, now: Instant, wall: SystemTime) -> Duration {
-        let due_by_wall = self.started.and_then(|started| wall.duration_since(started).ok()).is_some_and(|ago| ago >= RECHECK);
-        if due_by_wall { Duration::ZERO } else { self.due.saturating_sub(self.since_origin(now)) }
+        let since = self.since_origin(now);
+        let by_wall = self.started.and_then(|(at, wall_at)| {
+            let ago = wall.duration_since(wall_at).ok()?;
+            (ago >= RECHECK).then(|| at.saturating_add(RETRY).saturating_sub(since))
+        });
+        let by_monotonic = self.due.saturating_sub(since);
+        by_wall.map_or(by_monotonic, |by_wall| by_wall.min(by_monotonic))
     }
 
     fn since_origin(&self, now: Instant) -> Duration {
@@ -418,6 +432,32 @@ mod tests {
         assert_eq!(clock.wait(t2 + RECHECK + SECOND, w2 + RECHECK + SECOND), RETRY);
     }
 
+    /// The first check had no answer and its retry waits; a check by hand in between leaves the
+    /// retry where it is when it has no answer either, and puts the next an hour on when it has.
+    #[test]
+    fn a_check_by_hand_leaves_a_waiting_retry_in_place() {
+        let (t0, w0) = start();
+        let mut clock = Clock::new(t0, 5 * SECOND);
+        clock.start(t0 + 5 * SECOND, w0 + 5 * SECOND);
+        clock.failed(t0 + 20 * SECOND);
+        let (retry, retry_wall) = (t0 + 20 * SECOND + RETRY, w0 + 20 * SECOND + RETRY);
+        clock.start(t0 + MINUTE, w0 + MINUTE);
+        assert_eq!(clock.wait(t0 + MINUTE, w0 + MINUTE), RETRY - 40 * SECOND);
+        clock.failed(t0 + MINUTE + 10 * SECOND);
+        assert_eq!(clock.wait(retry, retry_wall), Duration::ZERO);
+        // The retry itself puts the next an hour on, and with no answer it stays there.
+        clock.start(retry, retry_wall);
+        clock.failed(retry + 10 * SECOND);
+        assert_eq!(clock.wait(retry + 10 * SECOND, retry_wall + 10 * SECOND), RECHECK - 10 * SECOND);
+
+        let mut clock = Clock::new(t0, 5 * SECOND);
+        clock.start(t0 + 5 * SECOND, w0 + 5 * SECOND);
+        clock.failed(t0 + 20 * SECOND);
+        clock.start(t0 + MINUTE, w0 + MINUTE);
+        clock.answered();
+        assert_eq!(clock.wait(t0 + MINUTE, w0 + MINUTE), RECHECK);
+    }
+
     /// The machine slept: the monotonic clock counted ten minutes of the hour since the last
     /// check started, the wall clock all of it.
     #[test]
@@ -428,11 +468,14 @@ mod tests {
         let t = t0 + 10 * MINUTE;
         assert_eq!(clock.wait(t, w0 + RECHECK), Duration::ZERO, "an hour of wall time");
         assert_eq!(clock.wait(t, w0 + RECHECK - SECOND), 50 * MINUTE, "not before");
+        assert_eq!(clock.wait(t0 + MINUTE, w0 + RECHECK), RETRY - MINUTE, "not within five minutes of the last start");
         // A wall clock set back makes nothing due; the monotonic clock still counts.
         assert_eq!(clock.wait(t, w0 - RECHECK), 50 * MINUTE, "set back");
         assert_eq!(clock.wait(t0 + RECHECK, w0 - RECHECK), Duration::ZERO);
         // The check that starts then counts both clocks from itself.
         clock.start(t, w0 + RECHECK);
         assert_eq!(clock.wait(t, w0 + RECHECK), RECHECK);
+        // A wall clock stepped forward again right away starts no check back to back.
+        assert_eq!(clock.wait(t, w0 + 3 * RECHECK), RETRY);
     }
 }

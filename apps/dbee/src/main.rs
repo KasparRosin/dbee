@@ -26,10 +26,10 @@
 //!   ([`SessionOptions::allowed_dirs`]). With `DBEE_ALLOW_TARGETS` set and this not, no folder is
 //!   allowed.
 //! - The update check ([`updates`]) asks GitHub for the newest release a few seconds after every
-//!   start, then an hour after each check (five minutes after one that failed); a run starts with
-//!   no offer. `DBEE_NO_UPDATE_CHECK=1` turns it off for good; it is also off in an isolated run
-//!   (`DBEE_ALLOW_TARGETS`), with `DBEE_NO_PREFS`, and in a development build (a binary under a
-//!   cargo target folder).
+//!   start, then an hour after each check (five minutes after the first of a row that failed); a
+//!   run starts with no offer. `DBEE_NO_UPDATE_CHECK=1` turns it off for good; it is also off in
+//!   an isolated run (`DBEE_ALLOW_TARGETS`), with `DBEE_NO_PREFS`, and in a development build (a
+//!   binary under a cargo target folder).
 //!   `DBEE_UPDATE_MANIFEST_URL` and `DBEE_UPDATE_PRETEND_VERSION` are test aids, taken only for
 //!   `http://127.0.0.1:<port>` (`docs/testing.md`).
 //! - `DBEE_TOOLS_PATH` (folders joined as the system joins paths) is searched for the database
