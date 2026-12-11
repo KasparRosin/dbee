@@ -33,11 +33,12 @@
 //! outcome back to where it came from ([`Origin`]), at once
 //! or when its job ends: a `needs…` error opens a dialog that runs it again with the answer; a
 //! close that the transaction prompt ran again with `end` says how it went in a toast
-//! ([`dialogs::ended`]); other errors show as a notice (a command that cannot run now gives its
-//! reason alone, as a sentence: [`notice_text`]), or under the connection form's buttons; the
-//! database error of a page load's job or an Apply's shows only in the table tab's card, and a
-//! query run's error that the engine recorded on its tab only in the query tab's card
-//! ([`crate::query_tab`]). Logs name command ids and error codes only.
+//! ([`dialogs::ended`]), and a check for updates what it found (the automatic check and a control
+//! channel's check say nothing in the window); other errors show as a notice (a command that
+//! cannot run now gives its reason alone, as a sentence: [`notice_text`]), or under the
+//! connection form's buttons; the database error of a page load's job or an Apply's shows only in
+//! the table tab's card, and a query run's error that the engine recorded on its tab only in the
+//! query tab's card ([`crate::query_tab`]). Logs name command ids and error codes only.
 //!
 //! The connection screen is [`crate::connections`]; the workspace (menu bar, tree, tabs, status
 //! bar, quick search) is [`crate::workspace`].
@@ -149,7 +150,7 @@ fn not_saved(e: &dbee_config::SaveError) -> Words {
 /// The command the update button runs.
 const UPDATE: &str = "app.update";
 /// The command whose job an update check is.
-const CHECK_FOR_UPDATES: &str = "app.checkForUpdates";
+pub(crate) const CHECK_FOR_UPDATES: &str = "app.checkForUpdates";
 /// How soon after the press before it a press on what opens a page is let go: a key held down
 /// presses its button many times a second, and each press would start an opener.
 const OPEN_AGAIN_SECS: f64 = 2.0;
@@ -680,6 +681,20 @@ impl DbeeApp {
         })
     }
 
+    /// What a check started from the menu says of its `answer`, read from the update button the
+    /// answer left: the newer release and what the button does with it, the release alone while
+    /// the button shows an install, or that this copy is the newest. Whole sentences of their own,
+    /// not through [`sentence`], which would write `Dbee`.
+    fn checked_words(&self, answer: &Json) -> String {
+        let version = |key: &str| answer[key].as_str().unwrap_or_default().to_owned();
+        match self.update_look() {
+            Some(UpdateLook::Update { to, .. }) => format!("dbee {to} is available: UPDATE installs it."),
+            Some(UpdateLook::Download { to }) => format!("dbee {to} is available: DOWNLOAD opens its page."),
+            Some(_) if answer["available"] == true => format!("dbee {} is available.", version("latest")),
+            _ => format!("dbee {} is up to date.", version("current")),
+        }
+    }
+
     /// A click on the update button or its RETRY: runs `app.update`, and opens the release's page
     /// when that is what the offer does. An install shows its progress and its end in the button,
     /// so only a refusal becomes a notice. A restart is not built yet: `RESTART TO UPDATE` does
@@ -1182,6 +1197,17 @@ impl DbeeApp {
             return;
         }
         if self.quit_goes_on(command, origin, &result) {
+            return;
+        }
+        // A check started from the menu says what it found; its failure is an error as any other.
+        if command == CHECK_FOR_UPDATES
+            && let Ok(answer) = &result
+        {
+            if answer["checked"] == true {
+                let words = self.checked_words(answer);
+                // The same answer again says so again.
+                self.notice_again(Kind::Success, words);
+            }
             return;
         }
         match origin {

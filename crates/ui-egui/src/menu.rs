@@ -1,8 +1,10 @@
 //! The menu bar, built from the commands' `menu` paths ([`DbeeApp::commands`]: the engine's and
-//! the UI-only ones): File, Edit, View and Query in that order, then any other top menu a command
-//! names, each listing its commands in registry order, a deeper path as a submenu. Edit lists its
-//! commands in groups, a line between each: Undo, Redo | Copy, Select All |
-//! Apply, Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…,
+//! the UI-only ones): File, Edit, View, Query and About in that order ([`MENUS`]), then any other
+//! top menu a command names, each listing its commands in registry order, a deeper path as a
+//! submenu. About lists Check for Updates under the running version (`dbee <version>`), a heading
+//! in `label` capitals that takes no focus; the entry is off while any check runs, the automatic
+//! one too, with the engine's reason ([`CHECK_RUNNING`]). Edit lists its commands in groups, a
+//! line between each: Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…,
 //! Export Tables…, Import into Table…, Import as New Table… | Export Database…, Import
 //! Database… | Quick Search; a group with none of its commands registered leaves no line. The
 //! export and import entries say why they are off in plain sentences, Export Table… and Import
@@ -23,23 +25,25 @@
 //!
 //! Automation ids: `menu-<Top>` for the top menus (`menu-File`) and `menu-<command id>` for the
 //! entries (`menu-tab.newQuery`), with the value `{label, shortcut, why?, checked?}`; a submenu's
-//! button is tagged with its path (`menu-View-Theme`). Entries are drawn
-//! (and tagged) only while their menu is open.
+//! button is tagged with its path (`menu-View-Theme`), and About's heading `menu-About-version`,
+//! with its words as written. Entries are drawn (and tagged) only while their menu is open.
 
+use dbee_engine::cmd::app::CHECK_RUNNING;
 use dbee_engine::{CommandInfo, Json};
 use egui::containers::menu::MenuBar;
 use serde_json::json;
 
 use crate::DbeeApp;
-use crate::app::Origin;
+use crate::app::{CHECK_FOR_UPDATES, Origin};
 use crate::automation::Tags;
 use crate::components::menu::{self, Item};
 use crate::components::tooltip::Hint;
 use crate::components::update::{RETRY, UpdateButton};
 use crate::shortcuts::SHORTCUTS;
 
-/// The top menus that come first, in this order.
-pub const MENUS: &[&str] = &["File", "Edit", "View", "Query"];
+/// The top menus that come first, in this order: About last, so that a later top menu never lands
+/// between Query and About.
+pub const MENUS: &[&str] = &["File", "Edit", "View", "Query", "About"];
 
 /// The params a menu entry runs with: those of its shortcut's row, else `{}`.
 pub fn params_for(shortcut: Option<&str>) -> Json {
@@ -88,6 +92,13 @@ pub(crate) fn bar(app: &mut DbeeApp, ui: &mut egui::Ui) {
 pub(crate) fn bar_taking(app: &mut DbeeApp, ui: &mut egui::Ui, taken: &[(&str, Option<&str>)]) -> Option<&'static str> {
     let mut commands = app.commands();
     crate::transfers::file_menu(app.session.state(), app.schema_selected(), &mut commands);
+    // Off while any check runs, the automatic one too, with the engine's words for a second one.
+    if app.session.running(CHECK_FOR_UPDATES)
+        && let Some(c) = commands.iter_mut().find(|c| c.id == CHECK_FOR_UPDATES)
+    {
+        c.enabled = false;
+        c.disabled_reason = Some(CHECK_RUNNING.to_owned());
+    }
     for c in &mut commands {
         if let Some((_, why)) = taken.iter().find(|(id, _)| *id == c.id) {
             c.enabled = why.is_none();
@@ -196,8 +207,16 @@ fn rows<'a>(commands: &'a [CommandInfo], path: &[&str]) -> Vec<Row<'a>> {
     grouped
 }
 
-/// The entries under menu `path` ([`rows`]).
+/// The entries under menu `path` ([`rows`]); About's under the running version, a heading.
 fn entries(ui: &mut egui::Ui, commands: &[CommandInfo], path: &[&str], checked: &str, tags: &mut Tags, chosen: &mut Option<&'static str>) {
+    if path == ["About"] {
+        // Nothing else in the window names the version once a connection is open, and a check's
+        // answer is measured against it.
+        let words = format!("dbee {}", env!("CARGO_PKG_VERSION"));
+        let r = menu::heading(ui, &words);
+        // A menu's first frame is a sizing pass, which reads every widget as disabled.
+        tags.tag_value_as("menu-About-version", &r, words, true);
+    }
     // A menu holding the chosen entry is a menu of choices: each entry has the mark's column.
     let choices = commands.iter().any(|c| c.menu == path && c.id == checked);
     for row in rows(commands, path) {
