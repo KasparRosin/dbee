@@ -256,6 +256,28 @@ fn a_check_by_hand_puts_the_next_automatic_check_an_hour_away() {
     assert_eq!(fetch.calls(), 1);
 }
 
+/// A check that ends with no answer, automatic or by hand, puts the next automatic check five
+/// minutes away: a start before the network is up still learns of a release within minutes. The
+/// automatic check's failure stays silent.
+#[test]
+fn a_check_with_no_answer_puts_the_next_automatic_check_five_minutes_away() {
+    let soon = |s: &Session, at: &str| {
+        let next = s.next_update_check().unwrap();
+        assert!(next > Duration::from_secs(4 * 60) && next <= Duration::from_secs(5 * 60), "{at}: {next:?}");
+    };
+    let fetch = FakeFetch::new(Err(UpdateError::Fetch("the connection failed".into())));
+    let mut s = with(Updates { automatic: true, ..updates(&fetch) });
+    assert_eq!(pump_until(&mut s, |s| fetch.calls() == 1 && !s.busy()), [Ok(json!({ "checked": false }))]);
+    soon(&s, "automatic");
+    assert!(s.take_ui_requests().is_empty(), "no notice and no dialog");
+    check(&mut s).unwrap_err();
+    soon(&s, "by hand");
+    // An answer puts it an hour away again.
+    fetch.answers(Ok(manifest("0.3.1")));
+    check(&mut s).unwrap();
+    assert!(s.next_update_check().unwrap() > Duration::from_secs(59 * 60));
+}
+
 #[test]
 fn a_failed_automatic_check_is_silent() {
     for answer in [Err(UpdateError::Fetch("the connection failed".into())), Ok(b"<html>".to_vec())] {

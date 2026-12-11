@@ -6,8 +6,9 @@
 //! session never checks, which is how tests, isolated runs and development builds run.
 //!
 //! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
-//! check that starts, automatic or by hand, while the session lasts. A session starts with no
-//! offer: the button shows once its first check has answered.
+//! check that starts, automatic or by hand, while the session lasts, and five minutes after one
+//! that ends with no answer. A session starts with no offer: the button shows once its first check
+//! has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
@@ -32,6 +33,10 @@ pub(crate) const UPDATE: &str = "app.update";
 /// session lasts: an hour, so a copy left open learns of a release within the hour it is
 /// published.
 const RECHECK: Duration = Duration::from_secs(60 * 60);
+
+/// How long after a check that ended with no answer the next automatic one runs: a start before
+/// the network was up still learns of a release within minutes.
+const RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// The progress cell's value while an install has no percent to show.
 const NO_PERCENT: u16 = u16::MAX;
@@ -255,16 +260,22 @@ impl Session {
     }
 
     /// What a check's answer does: a newer release becomes the offer, anything else takes an
-    /// offer away; an install that runs, is done or failed keeps the state. An automatic check's
+    /// offer away; an install that runs, is done or failed keeps the state. A check with no answer
+    /// puts the next automatic one [`RETRY`] away and leaves the state; an automatic check's
     /// failure is no error.
     fn apply_update_check(&mut self, latest: Result<Version, EngineError>, automatic: bool) -> Result<Json, EngineError> {
         let latest = match latest {
             Ok(latest) => latest,
-            Err(e) if automatic => {
+            Err(e) => {
+                if let Some(updater) = self.updates.as_mut() {
+                    updater.due = after(RETRY);
+                }
+                if !automatic {
+                    return Err(e);
+                }
                 log::debug!("update check: no answer ({})", e.code());
                 return Ok(json!({ "checked": false }));
             }
-            Err(e) => return Err(e),
         };
         let Some(updater) = self.updates.as_ref() else { return Ok(crate::cmd::ignored()) };
         let found = offer(&updater.options, &latest);
