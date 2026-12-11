@@ -150,8 +150,8 @@ impl Updater {
     }
 }
 
-/// The file in the settings folder where versions before every start checked kept the last
-/// check's answer.
+/// The file in the settings folder in which older versions kept the last check's answer, so that
+/// a start within six hours of it asked nobody.
 const OLD_ANSWER: &str = "update-check.json";
 
 /// Removes [`OLD_ANSWER`] from the settings folder `dir`, as nothing reads it any more. Quietly:
