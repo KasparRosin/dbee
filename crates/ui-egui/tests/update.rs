@@ -65,7 +65,6 @@ fn updates(latest: &str) -> Updates {
         repo: Repo::default(),
         automatic: true,
         first_check: Duration::ZERO,
-        remember: false,
     }
 }
 

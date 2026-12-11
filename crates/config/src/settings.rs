@@ -251,21 +251,6 @@ fn save_field(dir: Option<&Path>, key: &str, value: serde_json::Value) -> Result
     written.map_err(|e| SaveError::Io(file, e))
 }
 
-/// The first `max` bytes of the file `name` in `dir`, for a small file of dbee's own kept beside
-/// the settings (the update check's last answer); `None` when it is missing, unreadable or
-/// larger.
-pub fn read_small_file(dir: &Path, name: &str, max: u64) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(dir.join(name)).ok()?.take(max.checked_add(1)?).read_to_end(&mut bytes).ok()?;
-    (u64::try_from(bytes.len()).ok()? <= max).then_some(bytes)
-}
-
-/// Writes the file `name` in `dir` whole, private to this user, as the settings file is written.
-pub fn write_small_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    private_dir(dir)?;
-    replace_private_file(&dir.join(name), bytes)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -444,17 +429,6 @@ mod tests {
             assert_eq!(ToolFamily::parse(f.as_str()), Some(f));
         }
         assert_eq!(ToolFamily::parse("sqlite"), None);
-    }
-
-    #[test]
-    fn a_small_file_comes_back_and_a_larger_one_does_not() {
-        let th = dbee_testkit::temp_home(None, None);
-        let dir = th.home.join("config");
-        assert_eq!(read_small_file(&dir, "note.json", 16), None);
-        write_small_file(&dir, "note.json", b"0123456789abcdef").unwrap();
-        assert_eq!(read_small_file(&dir, "note.json", 16).as_deref(), Some(&b"0123456789abcdef"[..]));
-        assert_eq!(read_small_file(&dir, "note.json", 15), None);
-        assert_eq!(read_small_file(&dir, "note.json", u64::MAX), None);
     }
 
     #[cfg(unix)]

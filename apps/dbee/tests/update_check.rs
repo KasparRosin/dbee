@@ -107,7 +107,7 @@ fn the_real_app_finds_a_newer_release_and_offers_its_download() {
     app.click("update-button");
     assert_eq!(app.inspect()["openedUrl"], PAGE);
 
-    // A test source's answer is not kept, and the setting is.
+    // No answer is kept, and the setting is.
     let settings = home.home.join(".config").join("dbee");
     assert!(!settings.join("update-check.json").exists());
     assert_eq!(app.execute("app.setUpdateCheck", json!({ "enabled": false })), json!({ "enabled": false }));

@@ -86,7 +86,6 @@ fn updates(fetch: &Arc<FakeFetch>) -> Updates {
         repo: Repo::default(),
         automatic: false,
         first_check: Duration::ZERO,
-        remember: false,
     }
 }
 
@@ -291,57 +290,24 @@ fn the_setting_turns_the_automatic_check_off_and_is_kept() {
     assert_eq!(second.journal().last().map(|(id, p)| (id.as_str(), p.clone())), Some(("app.setUpdateCheck", json!({ "enabled": true }))));
 }
 
+/// A start within hours of the last check still learns of a release published since: every start
+/// checks, `first_check` after it, whatever an older version kept in the settings folder.
 #[test]
-fn a_fresh_answer_is_kept_across_a_restart() {
+fn every_start_checks_whatever_an_older_version_kept() {
     let home = temp_home(None, None);
     let dir = home.home.join("config");
-    let fetch = FakeFetch::release("0.3.1");
-    let remembering = |fetch: &Arc<FakeFetch>| Updates { automatic: true, remember: true, first_check: Duration::from_secs(3600), ..updates(fetch) };
-    let mut s = session_in_adjusted(home, |o| o.updates = Some(remembering(&fetch)));
-    assert!(!dir.join("update-check.json").exists());
-    check(&mut s).unwrap();
-    let kept = std::fs::read_to_string(dir.join("update-check.json")).unwrap();
-    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
-    assert_eq!(kept["latest"], "0.3.1");
-    assert_eq!(kept["version"], 1);
-    assert!(kept["checkedAt"].as_u64().unwrap() > 1_700_000_000);
-
-    // The next start shows the offer at once and asks nobody for almost six hours.
-    let again = FakeFetch::release("0.3.1");
-    let mut second =
-        Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(remembering(&again)), ..SessionOptions::default() }).unwrap();
-    assert!(matches!(&second.state().update, UpdateState::Available(o) if o.to == Version::new(0, 3, 1)));
-    let next = second.next_update_check().unwrap();
-    assert!(next > Duration::from_secs(5 * 60 * 60) && next <= Duration::from_secs(6 * 60 * 60), "{next:?}");
-    second.pump();
-    assert!(!second.busy());
-    assert_eq!(again.calls(), 0);
-
-    // A copy that is that release by now is offered nothing.
-    let newer = Updates { current: Version::new(0, 3, 1), ..remembering(&again) };
-    let third = Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(newer), ..SessionOptions::default() }).unwrap();
-    assert_eq!(third.state().update, UpdateState::None);
-
-    // An answer that is old, from the future or no answer at all counts for nothing.
-    for text in [
-        r#"{"version":1,"checkedAt":1000,"latest":"0.3.1"}"#.to_string(),
-        r#"{"version":1,"checkedAt":99999999999,"latest":"0.3.1"}"#.to_string(),
-        "garbage{".to_string(),
-        " ".repeat(10_000),
-    ] {
-        std::fs::write(dir.join("update-check.json"), &text).unwrap();
-        let s =
-            Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(remembering(&again)), ..SessionOptions::default() }).unwrap();
-        assert_eq!(s.state().update, UpdateState::None, "{text:.40}");
-        assert_eq!(s.next_update_check().map(|d| d <= Duration::from_secs(3600)), Some(true));
-    }
-
-    // Without `remember` nothing is read and nothing is written.
-    std::fs::remove_file(dir.join("update-check.json")).unwrap();
-    let mut forgetful =
-        Session::new(SessionOptions { config_dir: Some(dir.clone()), updates: Some(updates(&again)), ..SessionOptions::default() }).unwrap();
-    check(&mut forgetful).unwrap();
-    assert!(!dir.join("update-check.json").exists());
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(dir.join("update-check.json"), format!(r#"{{"version":1,"checkedAt":{now},"latest":"0.3.1"}}"#)).unwrap();
+    let fetch = FakeFetch::release("0.3.2");
+    let first_check = Duration::from_millis(300);
+    let mut s = session_in_adjusted(home, |o| o.updates = Some(Updates { automatic: true, first_check, ..updates(&fetch) }));
+    assert_eq!(s.state().update, UpdateState::None, "no offer before this start's check has answered");
+    let next = s.next_update_check().unwrap();
+    assert!(next <= first_check, "the first check runs `first_check` after the start: {next:?}");
+    pump_until(&mut s, |s| s.state().update != UpdateState::None);
+    assert_eq!(fetch.calls(), 1);
+    assert!(matches!(&s.state().update, UpdateState::Available(o) if o.to == Version::new(0, 3, 2)), "the offer is this check's answer");
 }
 
 fn installing() -> (common::TestSession, Arc<FakeFetch>, Sender<Result<(), String>>) {

@@ -5,17 +5,20 @@
 //! the network comes in through [`Updates`] ([`crate::SessionOptions::updates`]): with none, a
 //! session never checks, which is how tests, isolated runs and development builds run.
 //!
+//! The automatic check runs [`Updates::first_check`] after every start ([`FIRST_CHECK_DELAY`] in
+//! the app), then [`RECHECK`] after each automatic check while the session lasts. No answer is
+//! kept between runs: a session starts with no offer, and the button shows once its first check
+//! has answered.
+//!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
 //! app), so every offer's action opens the release's page and the state stops at `available`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use dbee_update::cache::{CACHE_FILE, MAX_CACHE};
-use dbee_update::{Action, Cache, Fetch, Install, InstallKind, Manifest, Offer, Platform, Progress, RECHECK, Repo, Version, first_check_in};
+use dbee_update::{Action, Fetch, Install, InstallKind, Manifest, Offer, Platform, Progress, Repo, Version};
 use serde_json::json;
 
 use crate::{Apply, EngineError, JobId, Json, Session};
@@ -24,6 +27,14 @@ use crate::{Apply, EngineError, JobId, Json, Session};
 pub(crate) const CHECK: &str = "app.checkForUpdates";
 /// The command the update button runs, and the label of an install's job.
 pub(crate) const UPDATE: &str = "app.update";
+
+/// How long after the start the app's first automatic check runs: long enough for the window to
+/// open first.
+pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+/// How long after an automatic check the next one runs while the session lasts: an hour, so a
+/// copy left open learns of a release within the hour it is published.
+pub const RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// The progress cell's value while an install has no percent to show.
 const NO_PERCENT: u16 = u16::MAX;
@@ -45,11 +56,9 @@ pub struct Updates {
     /// Whether the session checks by itself, while the settings leave the check on. Off, only
     /// `app.checkForUpdates` checks.
     pub automatic: bool,
-    /// How long after the start the first automatic check runs, when no fresh answer is kept.
+    /// How long after the start the first automatic check runs ([`FIRST_CHECK_DELAY`] in the
+    /// app); the next ones follow [`RECHECK`] apart.
     pub first_check: Duration,
-    /// Whether the last answer is kept in the settings folder, so a restart does not ask again
-    /// while it is fresh.
-    pub remember: bool,
 }
 
 impl std::fmt::Debug for Updates {
@@ -61,7 +70,6 @@ impl std::fmt::Debug for Updates {
             .field("platform", &self.platform)
             .field("repo", &self.repo)
             .field("automatic", &self.automatic)
-            .field("remember", &self.remember)
             .finish_non_exhaustive()
     }
 }
@@ -116,15 +124,10 @@ pub(crate) fn action_json(action: &Action) -> Json {
 /// automatic check.
 pub(crate) struct Updater {
     pub(crate) options: Updates,
-    config_dir: Option<PathBuf>,
     /// When the next automatic check runs.
     due: Instant,
     /// The running install's percent, or [`NO_PERCENT`].
     progress: Arc<AtomicU16>,
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// `now + wait`, or `now` when that cannot be told.
@@ -134,20 +137,11 @@ fn after(wait: Duration) -> Instant {
 }
 
 impl Updater {
-    /// The checker and the state a session starts with: the kept answer's offer while it is
-    /// fresh, and the first check after it no longer is.
-    pub(crate) fn start(options: Updates, config_dir: Option<PathBuf>) -> (Updater, UpdateState) {
-        let now = unix_now();
-        let kept = (options.remember)
-            .then(|| {
-                config_dir.as_deref().and_then(|dir| dbee_config::read_small_file(dir, CACHE_FILE, u64::try_from(MAX_CACHE).unwrap_or(u64::MAX)))
-            })
-            .flatten()
-            .and_then(|bytes| Cache::parse(&bytes))
-            .filter(|cache| cache.is_fresh(now));
-        let state = kept.as_ref().and_then(|cache| offer(&options, &cache.latest)).map_or(UpdateState::None, UpdateState::Available);
-        let wait = if kept.is_some() { first_check_in(kept.as_ref(), now) } else { options.first_check };
-        (Updater { options, config_dir, due: after(wait), progress: Arc::new(AtomicU16::new(NO_PERCENT)) }, state)
+    /// The checker of a session that starts now: its first automatic check is
+    /// [`Updates::first_check`] away.
+    pub(crate) fn start(options: Updates) -> Updater {
+        let due = after(options.first_check);
+        Updater { options, due, progress: Arc::new(AtomicU16::new(NO_PERCENT)) }
     }
 }
 
@@ -226,24 +220,13 @@ impl Session {
         }
     }
 
-    /// Starts a check as a job: the fetch and the parse on a blocking thread, the answer kept in
-    /// the settings folder, then applied to the state. `None` when this run does not check.
+    /// Starts a check as a job: the fetch and the parse on a blocking thread, then the answer
+    /// applied to the state. `None` when this run does not check.
     pub(crate) fn start_update_check(&mut self, automatic: bool) -> Option<JobId> {
         let updater = self.updates.as_ref()?;
         let fetch = Arc::clone(&updater.options.fetch);
-        let keep_in = updater.options.remember.then(|| updater.config_dir.clone()).flatten();
         let fut = async move {
-            let read = tokio::task::spawn_blocking(move || {
-                let manifest = Manifest::parse(&fetch.manifest()?)?;
-                if let Some(dir) = keep_in {
-                    let cache = Cache { checked_at: unix_now(), latest: manifest.version.clone() };
-                    if dbee_config::write_small_file(&dir, CACHE_FILE, &cache.to_bytes()).is_err() {
-                        log::debug!("update check: the answer could not be kept");
-                    }
-                }
-                Ok::<Version, dbee_update::UpdateError>(manifest.version)
-            })
-            .await;
+            let read = tokio::task::spawn_blocking(move || Manifest::parse(&fetch.manifest()?).map(|m| m.version)).await;
             let latest = match read {
                 Ok(read) => read.map_err(update_error),
                 Err(_) => Err(EngineError::Update("the check stopped before it had an answer".into())),

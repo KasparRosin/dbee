@@ -104,10 +104,6 @@ impl Source {
             Source::Loopback(base) => format!("{base}/{MANIFEST_NAME}"),
         }
     }
-
-    pub fn is_loopback(&self) -> bool {
-        matches!(self, Source::Loopback(_))
-    }
 }
 
 /// Reads the newest release's manifest. The engine holds one behind this trait, so its tests
@@ -243,7 +239,7 @@ mod tests {
             ("http://127.0.0.1:1/x", "http://127.0.0.1:1/x/SHA256SUMS.txt"),
         ] {
             let source = Source::loopback(text).unwrap();
-            assert!(source.is_loopback());
+            assert!(matches!(source, Source::Loopback(_)));
             assert_eq!(source.manifest_url(), url);
         }
         for text in [
