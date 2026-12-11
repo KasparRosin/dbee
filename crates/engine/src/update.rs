@@ -7,11 +7,11 @@
 //!
 //! The automatic check runs [`Updates::first_check`] after every start, then an hour after each
 //! check that starts, while the session lasts; five minutes after a check that ends with no
-//! answer, the first of a row only. A check by hand while checks go unanswered leaves the next
-//! automatic one where it is. After a sleep the check is due once an hour of wall-clock time has
-//! passed since the last check started, though not within five minutes of that start on the
-//! monotonic clock. [`Clock`] holds these rules. A session starts with no offer: the button shows
-//! once its first check has answered.
+//! answer, the first of a row only. A check by hand while checks go unanswered puts the next
+//! automatic one off only when it gets an answer. After a sleep the check is due once an hour of
+//! wall-clock time has passed since the last check started, though not within five minutes of
+//! that start on the monotonic clock. [`Clock`] holds these rules. A session starts with no
+//! offer: the button shows once its first check has answered.
 //!
 //! The state goes `none → available → updating → ready`, or `→ failed` and from there back to
 //! `updating` on a retry. No install step exists yet ([`Updates::installer`] is `None` in the
