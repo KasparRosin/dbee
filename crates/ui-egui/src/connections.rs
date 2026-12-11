@@ -70,7 +70,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Label, Layout, Margin, Rect, Scr
 use serde_json::json;
 
 use crate::DbeeApp;
-use crate::app::{Origin, sentence};
+use crate::app::{Origin, VERSION_WORDS, sentence};
 use crate::automation::Tags;
 use crate::components::Look;
 use crate::components::button::BarButton;
@@ -859,9 +859,6 @@ pub(crate) fn line_job(ui: &egui::Ui, mut job: LayoutJob, width: f32) -> std::sy
 
 /// The row menu's and File > Connect's reason while a test or connect runs.
 pub(crate) const BUSY_CONNECT: &str = "Connect: not now, a test or connect is running";
-
-/// The running version as the version bar and About name it.
-pub(crate) const VERSION_WORDS: &str = concat!("dbee ", env!("CARGO_PKG_VERSION"));
 
 /// The version bar along the window's bottom: [`VERSION_WORDS`] in `label` caps, 12 in, on `card`
 /// with a 1 px `line` along its top. Tagged `conn-version` (the whole bar) with the words as written.

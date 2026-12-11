@@ -34,12 +34,11 @@ use egui::containers::menu::MenuBar;
 use serde_json::json;
 
 use crate::DbeeApp;
-use crate::app::{CHECK_FOR_UPDATES, Origin};
+use crate::app::{CHECK_FOR_UPDATES, Origin, VERSION_WORDS};
 use crate::automation::Tags;
 use crate::components::menu::{self, Item};
 use crate::components::tooltip::Hint;
 use crate::components::update::{RETRY, UpdateButton};
-use crate::connections::VERSION_WORDS;
 use crate::shortcuts::SHORTCUTS;
 
 /// The top menus that come first, in this order: About last, so that a later top menu never lands
