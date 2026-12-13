@@ -21,19 +21,26 @@ runs:
           echo "deb [arch=riscv64] http://ports.ubuntu.com/ubuntu-ports $suite main universe restricted multiverse"
         done | sudo tee /etc/apt/sources.list.d/riscv64.list
         sudo apt-get update
-        # gcc's runtime (libgcc-s1, libstdc++6, libatomic1) installs for riscv64 only at the version
-        # its amd64 copy has, and Ubuntu's riscv64 build of a gcc update can come days after the
-        # amd64 one. Until it is out, apt takes that source's packages at the version the ports
-        # archive has, for amd64 too: the ones the runner has newer step back.
+        # gcc's runtime (libgcc-s1, libstdc++6, libatomic1) is Multi-Arch: same: it installs for
+        # riscv64 only at the version apt takes for amd64. Ubuntu's riscv64 build of a gcc update can
+        # come later than the amd64 one; until it is out, apt takes that source's amd64 packages at
+        # the version the ports archive has, while amd64 still lists it, and the ones the runner has
+        # newer step back. --no-remove: the step fails where apt could only do that by removing
+        # packages.
         ports=$(apt-cache policy libgcc-s1:riscv64 | awk '/Candidate:/ { print $2 }')
-        native=$(apt-cache policy libgcc-s1:amd64 | awk '/Candidate:/ { print $2 }')
-        if [ "$native" != "$ports" ]; then
-          source=$(dpkg-query -W -f='${source:Package}' libgcc-s1:amd64)
-          printf 'Package: src:%s\nPin: version %s\nPin-Priority: 1001\n' "$source" "$ports" | sudo tee /etc/apt/preferences.d/riscv64-ports-behind
-          echo "::warning::The ports archive has $source for riscv64 at $ports, behind amd64's $native: this job takes $source's packages at $ports."
+        amd64=$(apt-cache policy libgcc-s1:amd64 | awk '/Candidate:/ { print $2 }')
+        behind=()
+        if [ -n "$ports" ] && dpkg --compare-versions "$ports" lt "$amd64"; then
+          src=$(dpkg-query -W -f='${source:Package}' libgcc-s1:amd64)
+          if [ -z "$(apt-cache show "libgcc-s1:amd64=$ports" 2> /dev/null)" ]; then
+            echo "::error::Ubuntu's ports archive has $src for riscv64 at $ports, behind amd64's $amd64, and amd64 no longer lists $ports: the riscv64 toolchain installs again once Ubuntu's riscv64 build of $amd64 is out."
+            exit 1
+          fi
+          printf 'Package: src:%s\nPin: version %s\nPin-Priority: 1001\n' "$src" "$ports" | sudo tee /etc/apt/preferences.d/riscv64-ports-behind
+          echo "::warning::Ubuntu's ports archive has $src for riscv64 at $ports, behind amd64's $amd64, so this job takes $src's amd64 packages at $ports too. The riscv64 files are built as usual: nothing to do."
+          behind=(--allow-downgrades --no-remove)
         fi
-        # --no-remove: a step back that apt can only solve by removing packages fails here.
-        sudo apt-get install -y --no-install-recommends --allow-downgrades --no-remove \
+        sudo apt-get install -y --no-install-recommends "${behind[@]}" \
           gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu libc6-dev-riscv64-cross libc6-dev:riscv64 qemu-user \
           libxkbcommon-dev:riscv64 libwayland-dev:riscv64 libx11-dev:riscv64 libxrandr-dev:riscv64 \
           libxi-dev:riscv64 libgl1-mesa-dev:riscv64 libasound2-dev:riscv64 pkg-config \
