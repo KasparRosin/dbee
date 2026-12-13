@@ -24,16 +24,16 @@ runs:
         # gcc's runtime (libgcc-s1, libstdc++6, libatomic1) is Multi-Arch: same: it installs for
         # riscv64 only at the version apt takes for amd64. Ubuntu's riscv64 build of a gcc update can
         # come later than the amd64 one; until it is out, apt takes that source's amd64 packages at
-        # the version the ports archive has, while amd64 still lists it, and the ones the runner has
-        # newer step back. --no-remove: the step fails where apt could only do that by removing
-        # packages.
+        # the version the ports archive has, while the amd64 archive or the runner still has it, and
+        # the ones the runner has newer step back. --no-remove: the step fails where apt could only
+        # do that by removing packages.
         ports=$(apt-cache policy libgcc-s1:riscv64 | awk '/Candidate:/ { print $2 }')
         amd64=$(apt-cache policy libgcc-s1:amd64 | awk '/Candidate:/ { print $2 }')
         behind=()
         if [ -n "$ports" ] && dpkg --compare-versions "$ports" lt "$amd64"; then
           src=$(dpkg-query -W -f='${source:Package}' libgcc-s1:amd64)
           if [ -z "$(apt-cache show "libgcc-s1:amd64=$ports" 2> /dev/null)" ]; then
-            echo "::error::Ubuntu's ports archive has $src for riscv64 at $ports, behind amd64's $amd64, and amd64 no longer lists $ports: the riscv64 toolchain installs again once Ubuntu's riscv64 build of $amd64 is out."
+            echo "::error::Ubuntu's ports archive has $src for riscv64 at $ports, behind amd64's $amd64, and amd64 no longer lists $ports: the riscv64 toolchain installs again once Ubuntu's riscv64 build of $src $amd64 is out."
             exit 1
           fi
           printf 'Package: src:%s\nPin: version %s\nPin-Priority: 1001\n' "$src" "$ports" | sudo tee /etc/apt/preferences.d/riscv64-ports-behind
