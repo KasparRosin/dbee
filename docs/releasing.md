@@ -1,6 +1,6 @@
 # Releasing dbee
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (status: eight releases are published, up to `v0.4.0`)
+> **Last reviewed:** 2026-12-13 · **Last updated:** 2026-12-13 · **Change:** minor (a `::warning::` in the riscv64 job)
 
 Every push to the `release` branch runs `.github/workflows/release.yml`. The workflow builds installers for macOS, Windows, Linux and FreeBSD and creates or updates a **draft** GitHub Release named `v<version>`, the tag alone. Nobody sees a draft until the owner publishes it. The workflows use no shared tooling from outside this repository; third-party actions are pinned to commit SHAs.
 
@@ -18,7 +18,7 @@ Every push to the `release` branch runs `.github/workflows/release.yml`. The wor
    Commit `Cargo.toml` and `Cargo.lock`.
 2. **Push `main` to `release`:** `git push origin main:release`. The workflow starts by itself.
 3. **Wait for the draft.** Notarization and the FreeBSD VM are the slow parts. The Releases page then has a draft `v<version>`, tagged the same on the pushed commit, with every artifact, `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`.
-4. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there means a signing secret was missing and that artifact is unsigned. A release without a valid `SHA256SUMS.txt.sig` is not drafted at all: the last job fails.
+4. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there is one of two things. A signing secret was missing: that artifact is unsigned. Or, in the Linux riscv64 job, Ubuntu's riscv64 archive is behind with gcc: the job used the older gcc runtime packages, the riscv64 files are built as usual and nothing needs doing. A release without a valid `SHA256SUMS.txt.sig` is not drafted at all: the last job fails.
 5. **Write the notes and publish** the draft in the GitHub UI. Publishing creates the tag. From 0.2.0 on, releases are full releases, not pre-releases; a version containing `-` (such as `0.0.1-rc.1`) would still be marked as one. The notes link to [installing.md](installing.md) for opening an unsigned build, instead of repeating the steps; links into the repository point at the release's commit, since its tag only exists once it's published.
 
 Pushing to `release` again before you publish rebuilds the same draft and replaces its assets. After publishing, the workflow refuses to touch that version again, so bump first.
@@ -40,6 +40,8 @@ Pushing to `release` again before you publish rebuilds the same draft and replac
 | Linux riscv64 | `dbee-<v>-linux-riscv64.{deb,rpm,tar.gz}` (cross-compiled) |
 | FreeBSD x86_64 | `dbee-<v>-freebsd-x86_64.tar.gz` (built in a FreeBSD VM by the `freebsd` job of `release.yml`) |
 | All | `SHA256SUMS.txt` and its signature, `SHA256SUMS.txt.sig` |
+
+When Ubuntu's ports archive is behind with gcc, the riscv64 job takes the older gcc runtime packages for that run and prints a `::warning::`.
 
 There is no web build: dbee is desktop only ([decisions](decisions.md)). Packaging scripts live in `packaging/{macos,windows,linux,freebsd}`; `packaging/icons.sh` regenerates icons from `assets/app-icon/`.
 
