@@ -2,19 +2,19 @@
   "schema": 1,
   "repo": "KasparRosin/dbee",
   "branch": "main",
-  "head": "9b15bfea5e2732f55a4caaa47988b6399f38febf",
-  "head_date": "2026-12-10T13:32:38Z",
-  "commits": 1952,
+  "head": "96e7446a5975d711ef80fe9fb637307fd251e80c",
+  "head_date": "2026-12-13T08:04:57Z",
+  "commits": 1987,
   "contributors": [
     {
       "login": "Kaspar Rosin",
       "people_entry": false,
-      "commits": 1952,
-      "lines_added": 295581,
-      "lines_deleted": 89244,
+      "commits": 1987,
+      "lines_added": 296850,
+      "lines_deleted": 90088,
       "binary_changes": 45,
       "first_commit": "2026-10-16T10:37:08Z",
-      "last_commit": "2026-12-10T13:01:08Z"
+      "last_commit": "2026-12-11T16:24:13Z"
     }
   ],
   "models": [
@@ -23,27 +23,27 @@
       "company": "Anthropic",
       "model": "Claude Opus",
       "version": "5.5",
-      "commits": 1282,
-      "lines_added": 117646,
-      "lines_deleted": 55038
+      "commits": 1300,
+      "lines_added": 118528,
+      "lines_deleted": 55639
     },
     {
       "id": "anthropic/claude-sonnet/5.5",
       "company": "Anthropic",
       "model": "Claude Sonnet",
       "version": "5.5",
-      "commits": 89,
-      "lines_added": 1486,
-      "lines_deleted": 895
+      "commits": 96,
+      "lines_added": 1601,
+      "lines_deleted": 976
     },
     {
       "id": "anthropic/claude-fable/5.2",
       "company": "Anthropic",
       "model": "Claude Fable",
       "version": "5.2",
-      "commits": 45,
-      "lines_added": 3407,
-      "lines_deleted": 824
+      "commits": 55,
+      "lines_added": 3679,
+      "lines_deleted": 986
     }
   ]
 }
