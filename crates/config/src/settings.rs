@@ -98,6 +98,19 @@ pub fn save_update_check(dir: Option<&Path>, on: bool) -> Result<(), SaveError> 
     save_field(dir, CHECK_FOR_UPDATES, on.into())
 }
 
+/// dbee 0.3.1 to 0.4.0 kept the last update check's answer in this file of the settings folder;
+/// nothing reads it.
+const UPDATE_CHECK_FILE: &str = "update-check.json";
+
+/// Removes [`UPDATE_CHECK_FILE`] from the settings folder `dir`; a file that is not there is no
+/// error.
+pub fn remove_update_check_file(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(UPDATE_CHECK_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 /// A folder a transfer dialog opens in: the one its last run used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Folder {
@@ -251,21 +264,6 @@ fn save_field(dir: Option<&Path>, key: &str, value: serde_json::Value) -> Result
     written.map_err(|e| SaveError::Io(file, e))
 }
 
-/// The first `max` bytes of the file `name` in `dir`, for a small file of dbee's own kept beside
-/// the settings (the update check's last answer); `None` when it is missing, unreadable or
-/// larger.
-pub fn read_small_file(dir: &Path, name: &str, max: u64) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(dir.join(name)).ok()?.take(max.checked_add(1)?).read_to_end(&mut bytes).ok()?;
-    (u64::try_from(bytes.len()).ok()? <= max).then_some(bytes)
-}
-
-/// Writes the file `name` in `dir` whole, private to this user, as the settings file is written.
-pub fn write_small_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    private_dir(dir)?;
-    replace_private_file(&dir.join(name), bytes)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -395,6 +393,24 @@ mod tests {
     }
 
     #[test]
+    fn the_update_check_file_is_removed_and_nothing_else() {
+        let th = dbee_testkit::temp_home(None, None);
+        let dir = th.home.join("config");
+        remove_update_check_file(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        remove_update_check_file(&dir).unwrap();
+        std::fs::write(dir.join(UPDATE_CHECK_FILE), "{}").unwrap();
+        save_theme(Some(&dir), ThemeChoice::Dark).unwrap();
+        remove_update_check_file(&dir).unwrap();
+        assert!(!dir.join(UPDATE_CHECK_FILE).exists());
+        assert_eq!(load_theme(Some(&dir)), ThemeChoice::Dark, "the settings stay");
+        // A folder of that name is not a file dbee wrote: it stays, and the caller hears of it.
+        std::fs::create_dir(dir.join(UPDATE_CHECK_FILE)).unwrap();
+        assert!(remove_update_check_file(&dir).is_err());
+        assert!(dir.join(UPDATE_CHECK_FILE).is_dir());
+    }
+
+    #[test]
     fn transfer_folders_come_back_and_keep_the_other_fields() {
         let th = dbee_testkit::temp_home(None, None);
         let (export, import) = (th.home.join("out"), th.home.join("in"));
@@ -444,17 +460,6 @@ mod tests {
             assert_eq!(ToolFamily::parse(f.as_str()), Some(f));
         }
         assert_eq!(ToolFamily::parse("sqlite"), None);
-    }
-
-    #[test]
-    fn a_small_file_comes_back_and_a_larger_one_does_not() {
-        let th = dbee_testkit::temp_home(None, None);
-        let dir = th.home.join("config");
-        assert_eq!(read_small_file(&dir, "note.json", 16), None);
-        write_small_file(&dir, "note.json", b"0123456789abcdef").unwrap();
-        assert_eq!(read_small_file(&dir, "note.json", 16).as_deref(), Some(&b"0123456789abcdef"[..]));
-        assert_eq!(read_small_file(&dir, "note.json", 15), None);
-        assert_eq!(read_small_file(&dir, "note.json", u64::MAX), None);
     }
 
     #[cfg(unix)]

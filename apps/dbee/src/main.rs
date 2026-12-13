@@ -25,12 +25,13 @@
 //!   run-isolated`) limits database files to those folders, and keeps SQL from opening other files
 //!   ([`SessionOptions::allowed_dirs`]). With `DBEE_ALLOW_TARGETS` set and this not, no folder is
 //!   allowed.
-//! - The update check ([`updates`]) asks GitHub for the newest release a few seconds after the
-//!   start and once a day. `DBEE_NO_UPDATE_CHECK=1` turns it off for good; it is also off in an
-//!   isolated run (`DBEE_ALLOW_TARGETS`), with `DBEE_NO_PREFS`, and in a development build (a
-//!   binary under a cargo target folder). `DBEE_UPDATE_MANIFEST_URL` and
-//!   `DBEE_UPDATE_PRETEND_VERSION` are test aids, taken only for `http://127.0.0.1:<port>`
-//!   (`docs/testing.md`).
+//! - The update check ([`updates`]) asks GitHub for the newest release a few seconds after every
+//!   start, then an hour after each check (five minutes after the first of a row that failed); a
+//!   run starts with no offer. `DBEE_NO_UPDATE_CHECK=1` turns it off for good; it is also off in
+//!   an isolated run (`DBEE_ALLOW_TARGETS`), with `DBEE_NO_PREFS`, and in a development build (a
+//!   binary under a cargo target folder).
+//!   `DBEE_UPDATE_MANIFEST_URL` and `DBEE_UPDATE_PRETEND_VERSION` are test aids, taken only for
+//!   `http://127.0.0.1:<port>` (`docs/testing.md`).
 //! - `DBEE_TOOLS_PATH` (folders joined as the system joins paths) is searched for the database
 //!   tools (`pg_dump`, `mysqldump`, …) before `PATH` ([`Session::set_tool_dirs`]); in an isolated
 //!   run it and the user's pick are the only places searched.
@@ -50,15 +51,20 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use dbee_config::{MemoryStore, SecretStore, keyring_store};
 use dbee_engine::{Session, SessionOptions, Updates};
 use dbee_ssh::SshEnv;
 use dbee_ui_egui::{Clipboard, DbeeApp};
-use dbee_update::{FIRST_CHECK_DELAY, HttpFetch, InstallKind, MANIFEST_URL_ENV, PRETEND_VERSION_ENV, Platform, Repo, Source};
+use dbee_update::{HttpFetch, InstallKind, MANIFEST_URL_ENV, PRETEND_VERSION_ENV, Platform, Repo, Source};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const APP_ID: &str = "dev.rosin.dbee";
+
+/// How long after the start the first automatic update check runs: long enough for the window to
+/// open first.
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 
 fn config_dir() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
@@ -235,8 +241,8 @@ fn update_checks_off(no_check: Option<OsString>, isolated: bool, prefs: bool, de
 
 /// What the session checks for updates with; `None` in a run that never checks
 /// ([`update_checks_off`]). The check reads GitHub's newest release of the repository the binary
-/// was built for; with a test source it reads that instead, keeps no answer, and takes the
-/// version `DBEE_UPDATE_PRETEND_VERSION` names as this copy's.
+/// was built for; with a test source it reads that instead, and takes the version
+/// `DBEE_UPDATE_PRETEND_VERSION` names as this copy's.
 fn updates(isolated: bool) -> Option<Updates> {
     let test_source = std::env::var(MANIFEST_URL_ENV).ok().and_then(|url| Source::loopback(&url));
     let development = std::env::current_exe().is_ok_and(|exe| dbee_update::is_development_build(&exe, &|path| path.exists()));
@@ -265,7 +271,6 @@ fn updates(isolated: bool) -> Option<Updates> {
         repo,
         automatic: true,
         first_check: FIRST_CHECK_DELAY,
-        remember: !source.is_loopback(),
     })
 }
 

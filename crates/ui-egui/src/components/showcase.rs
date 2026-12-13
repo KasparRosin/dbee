@@ -1264,7 +1264,7 @@ fn bars(ui: &mut Ui) {
             ui.spacing_mut().item_spacing.y = SPACE_8;
             for open in [None, Some("View")] {
                 let (rect, _) = ui.allocate_exact_size(vec2(STRIP_W, SLIM_BAR_H), Sense::hover());
-                let titles = ["File", "Edit", "View", "Query"].map(|w| (w, Some(w) == open));
+                let titles = ["File", "Edit", "View", "Query", "About"].map(|w| (w, Some(w) == open));
                 menu_bar(ui, rect.min, STRIP_W, &titles);
             }
         });
@@ -1909,7 +1909,7 @@ fn menus(ui: &mut Ui) {
     });
     section(ui, "menubar/title open, View menu, Theme submenu: the chosen mark sits in a left column", SPACE_8, |ui| {
         let (scene, _) = ui.allocate_exact_size(SCENE, Sense::hover());
-        let titles = menu_bar(ui, scene.min, SCENE.x, &[("File", false), ("Edit", false), ("View", true), ("Query", false)]);
+        let titles = menu_bar(ui, scene.min, SCENE.x, &[("File", false), ("Edit", false), ("View", true), ("Query", false), ("About", false)]);
         let view = titles.get(2).map_or(scene.min.x, |r| r.left());
         let at = |pos| UiBuilder::new().max_rect(Rect::from_min_size(pos, SCENE)).layout(Layout::top_down(Align::Min));
         let shown = ui.scope_builder(at(pos2(view, scene.top() + SLIM_BAR_H)), |ui| {
@@ -1989,7 +1989,7 @@ fn update_buttons(ui: &mut Ui) {
         menu::bar(&mut bar, |ui| {
             let row = ui.max_rect();
             let mut titles_right = row.left();
-            for title in ["File", "Edit", "View", "Query"] {
+            for title in ["File", "Edit", "View", "Query", "About"] {
                 titles_right = titles_right.max(ui.add(BarTitle::new(title)).rect.right());
             }
             UpdateButton::new(&download).show_in_bar(ui, row, titles_right);

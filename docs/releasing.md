@@ -1,10 +1,10 @@
 # Releasing dbee
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-26 · **Change:** minor (status: `v0.3.1` and `v0.3.2` are published, the first with a signed checksum file)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (status: eight releases are published, up to `v0.4.0`)
 
 Every push to the `release` branch runs `.github/workflows/release.yml`. The workflow builds installers for macOS, Windows, Linux and FreeBSD and creates or updates a **draft** GitHub Release named `v<version>`, the tag alone. Nobody sees a draft until the owner publishes it. The workflows use no shared tooling from outside this repository; third-party actions are pinned to commit SHAs.
 
-**Status:** five releases are published: `v0.1.0`, a test of the pipeline, as a pre-release, `v0.2.0` as the first full release, `v0.3.0`, `v0.3.1` and `v0.3.2`. From `v0.3.1` on the checksum file is signed with the release key, pinned since 2026-11-25; the installers themselves are unsigned in all five (macOS ad-hoc, not notarized). User-facing names say **dbee**; files, binaries and ids stay lowercase (`dbee-<version>-<platform>-<arch>.<ext>`, app id `dev.rosin.dbee`).
+**Status:** eight releases are published: `v0.1.0`, a test of the pipeline, as a pre-release, `v0.2.0` as the first full release, `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.3.3`, `v0.3.4` and `v0.4.0`. From `v0.3.1` on the checksum file is signed with the release key, pinned since 2026-11-25; the installers themselves are unsigned in all of them (macOS ad-hoc, not notarized). User-facing names say **dbee**; files, binaries and ids stay lowercase (`dbee-<version>-<platform>-<arch>.<ext>`, app id `dev.rosin.dbee`).
 
 ## Cutting a release
 

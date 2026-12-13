@@ -1,4 +1,5 @@
-//! Which release a copy is offered: only one strictly newer than itself, and never a pre-release.
+//! Which release a copy is offered: only one strictly newer than itself, and never a pre-release
+//! or one with build metadata.
 
 use semver::Version;
 
@@ -19,11 +20,12 @@ pub fn parse_version(text: &str) -> Result<Version, UpdateError> {
     Ok(version)
 }
 
-/// Whether a copy at `current` is offered `latest`: `latest` is a final release and comes after
-/// `current` in semver's precedence (so a pre-release copy is offered its final release, and
-/// build metadata counts for nothing).
+/// Whether a copy at `current` is offered `latest`: `latest` is a final release with no build
+/// metadata (a release of dbee never has any) and comes after `current` in semver's precedence (so
+/// a pre-release copy is offered its final release, and the copy's own build metadata counts for
+/// nothing).
 pub fn is_newer(current: &Version, latest: &Version) -> bool {
-    latest.pre.is_empty() && latest.cmp_precedence(current) == std::cmp::Ordering::Greater
+    latest.pre.is_empty() && latest.build.is_empty() && latest.cmp_precedence(current) == std::cmp::Ordering::Greater
 }
 
 #[cfg(test)]
@@ -64,11 +66,14 @@ mod tests {
         assert!(!is_newer(&v("0.4.1-rc.1"), &v("0.4.0")));
     }
 
+    /// A release of dbee never has build metadata, so one that has is no offer; a copy's own build
+    /// metadata counts for nothing.
     #[test]
-    fn build_metadata_counts_for_nothing() {
+    fn a_release_with_build_metadata_is_never_offered() {
         assert!(!is_newer(&v("0.3.0"), &v("0.3.0+build.7")));
-        assert!(!is_newer(&v("0.3.0+a"), &v("0.3.0+b")));
-        assert!(is_newer(&v("0.3.0+z"), &v("0.3.1+a")));
+        assert!(!is_newer(&v("0.3.0"), &v("0.3.1+build.7")));
+        assert!(!is_newer(&v("0.3.0+a"), &v("1.0.0+b")));
+        assert!(is_newer(&v("0.3.0+z"), &v("0.3.1")));
     }
 
     #[test]

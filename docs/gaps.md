@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-10 · **Change:** minor (entry 95: a lost answer to a new MySQL or MariaDB table's `CREATE TABLE`; entry 94: the MariaDB `--ssl-fp` refusal says where it applies, and the builds that run the tools; entry 95 also lists a kill's part file, a file that appeared at a later table's destination and, for one table or a query result, a file that appeared at the destination while it ran; entry 95: a part file an export could not remove stays, unnamed; entry 93 dropped with the replace; entries 90 to 92, 94 and 95 say what the tools' own import and export leave, among them the checks a MySQL or MariaDB file escapes, the SSH forward's reach, which tools run, and four small limits of imports and exports; entry 95: a cancelled import's database left behind is said; a failed import into a new SQLite file says nothing of a file it could not remove; a quit that stops an import whose new database cannot be dropped closes without saying so) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-11 · **Change:** minor (entries 59 and 65: the update check timing, the About menu; entry 96: the settings folder from an empty or relative variable) · **Target:** Beekeeper Studio 5.5.7
 
 Ranked by user impact; pick from the top. Each entry says what is missing or limited, the evidence a reviewer can rerun, who it hurts and an estimate. Hours are agent wall-clock hours, **estimated**. Timings are **measured**, in a dev build (the workspace's dev profile: dbee's crates at opt-level 1, dependencies at 2). They are quoted from [`target-app-parity.md`](target-app-parity.md), "Performance", which holds every measurement with its machine, runs and load averages.
 
@@ -493,12 +493,12 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 
 ### 59. The update button only offers a download: no install step (F)
 
-- **Exists:** the check and the button. A copy asks GitHub for the newest release's `SHA256SUMS.txt` a few seconds after it starts and once a day (one HTTPS GET; [`decisions.md`](decisions.md)), and when that release is newer, the right end of the menu bar reads `DOWNLOAD 0.5.0` on both screens: a click starts the desktop's opener with the release's page ([`decisions.md`](decisions.md), 2026-11-26). In 0.3.1 and 0.3.2 the click opens nothing (they were built without what opens a link), so those two are updated by hand. With no newer release nothing is shown. The other states are drawn and the session's state machine runs them (`UPDATE 0.4.0 → 0.5.0`, `UPDATING 42%`, `RESTART TO UPDATE`, `UPDATE FAILED` with the reason on hover and `RETRY`), but only tests and the components showcase reach them, through an install step the tests bring. Each package carries a one-word marker of how it was installed, and the app reads it (`deb`, `rpm`, `tar`, `msi`, `portable`; AppImage, Flatpak and the macOS app are known without one).
+- **Exists:** the check and the button. A copy asks GitHub for the newest release's `SHA256SUMS.txt` a few seconds after every start and then every hour, keeping no answer between runs (one HTTPS GET; [`decisions.md`](decisions.md)), and when that release is newer, the right end of the menu bar reads `DOWNLOAD 0.5.0` on both screens: a click starts the desktop's opener with the release's page ([`decisions.md`](decisions.md), 2026-11-26). In 0.3.1 and 0.3.2 the click opens nothing (they were built without what opens a link), so those two are updated by hand. With no newer release nothing is shown. The other states are drawn and the session's state machine runs them (`UPDATE 0.4.0 → 0.5.0`, `UPDATING 42%`, `RESTART TO UPDATE`, `UPDATE FAILED` with the reason on hover and `RETRY`), but only tests and the components showcase reach them, through an install step the tests bring. Each package carries a one-word marker of how it was installed, and the app reads it (`deb`, `rpm`, `tar`, `msi`, `portable`; AppImage, Flatpak and the macOS app are known without one).
 - **Missing:** the install step for each format: `.deb` and `.rpm` through pkexec (apt-get, dnf or zypper; the system asks for the password once per update), the AppImage, the `.tar.gz`, the Windows portable zip and MSI, and the macOS app. Flatpak and an unknown install keep `DOWNLOAD`. dbee itself never runs as root.
 - **Exists:** signed releases, from 0.3.1 on ([`releasing.md`](releasing.md)); 0.3.0 and earlier are unsigned.
 - **Missing:** the app does not fetch the signature yet. Until the app checks a release's signature nothing may be installed: the install step must refuse a manifest without a valid signature, and a file whose SHA-256 is not the manifest's.
 - **Missing:** the restart: `RESTART TO UPDATE` is drawn, and a click does nothing more yet.
-- **Limit:** the click was run on Linux with a stand-in opener only. A real `xdg-open` handing the page to a browser, the Flatpak's portal, macOS's `open` and Windows' `rundll32` were not run, and on Windows a page that does not open is not noticed (`rundll32` ends well whatever happened). On a Wayland desktop a browser that is already open may take the page without coming to the front, as the opener is handed no activation token (from how those desktops are described; not run). A manifest's version may carry build metadata (`0.3.3+words`, 64 bytes at most), which shows in the button; such a version's page is not opened.
+- **Limit:** the click was run on Linux with a stand-in opener only. A real `xdg-open` handing the page to a browser, the Flatpak's portal, macOS's `open` and Windows' `rundll32` were not run, and on Windows a page that does not open is not noticed (`rundll32` ends well whatever happened). On a Wayland desktop a browser that is already open may take the page without coming to the front, as the opener is handed no activation token (from how those desktops are described; not run). A version with build metadata (`0.3.3+words`) is never offered, so no button shows it; a check by hand then says this copy is up to date.
 - **Limit:** the Windows and FreeBSD marker edits (`packaging/windows/`, `packaging/freebsd/package.sh`) were not built here; the Linux packages were, and each carries its marker (measured, 2026-11-23). No test runs on macOS or Windows, so the app bundle's detection is tested on pretend trees only.
 - **Evidence:** `crates/update` (its tests), `crates/engine/tests/update.rs`, `crates/ui-egui/tests/update.rs`, `apps/dbee/tests/update_check.rs` (the real window against a stand-in on `127.0.0.1`); `Updates::installer` is `None` in `apps/dbee/src/main.rs`; `.github/actions/draft-release/action.yml` (the signing and check steps), `crates/update/examples/check_release.rs`.
 - **Impact:** a user learns of a new version in the app, but still downloads and installs it by hand.
@@ -519,11 +519,12 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 - **Impact:** small: it fails loudly, flagging a colour in test code, never quietly letting one through in drawing code.
 - **Estimate:** 0.5 h (estimated).
 
-### 65. No Help menu or About (F)
+### 65. No Help menu; About holds only the version and Check for Updates (F)
 
-- **Missing:** a Help menu with About, which shows dbee's version once the update button (59) no longer does. Planned with 59 since 2026-11-10; not designed yet.
-- **Evidence:** the menu bar has File, Edit, View and Query (`MENUS`, `crates/ui-egui/src/menu.rs`); the version shows only on the connection screen.
-- **Impact:** with 59 in place, the version can't be seen from the workspace.
+- **Exists:** an About menu after Query: its first row names the running version and Check for Updates asks for a newer release by hand (2026-12-11).
+- **Missing:** a Help menu, and About's Contributors and Models ([`contributors.md`](contributors.md)), which are planned and not designed.
+- **Evidence:** the menu bar has File, Edit, View, Query and About (`MENUS`, `crates/ui-egui/src/menu.rs`).
+- **Impact:** small: the version and the manual check are in the workspace; there is no help to open and no credits to read.
 - **Estimate:** 1 h (estimated), once designed.
 
 ### 66. Names inside the engine's messages are drawn in `body`, not `data` (U)
@@ -666,10 +667,19 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 - **Impact:** a sorted column of names with accents, of enum labels or of intervals can be in another order than the database would give. An `ORDER BY` in the statement gives the database's.
 - **Estimate:** not estimated: per type, dbee would need the engine's own order (an enum's labels from the catalog, a collation's rules), or to ask the database, which the decision rules out.
 
+### 96. An empty or relative config variable puts the settings folder in the working folder (S)
+
+- **Limit:** `config_dir` (`apps/dbee/src/main.rs`) takes `XDG_CONFIG_HOME` as it is when it is set, so an empty one or a relative one (a literal `~/.config`, for example) gives a settings folder relative to the folder dbee was started in; an empty `HOME` (macOS, and Linux and FreeBSD without `XDG_CONFIG_HOME`) or `APPDATA` (Windows) does the same. Settings, connections and logs are then kept there; with `--control`, so are the control channel's token file (`control-<port>.token`, unless `DBEE_CONTROL_TOKEN_FILE` is set) and the screenshots (unless `DBEE_SCREENSHOT_DIR` is set); and every start removes an `update-check.json` there. The XDG specification says empty and relative values are to be ignored; dbee does not ignore them. It is older than the update check's change.
+- **Evidence:** `config_dir` in `apps/dbee/src/main.rs`: `var_os` and `PathBuf::from` with no test for empty or relative.
+- **Impact:** small: it needs such a value in the environment; dbee then writes its files into whatever folder it was started in.
+- **Estimate:** not estimated.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-11 | minor | Entry 96: an empty or relative `XDG_CONFIG_HOME`, or an empty `HOME` or `APPDATA`, gives a settings folder relative to the working folder. |
+| 2026-12-11 | minor | Entry 59: the check runs at every start and every hour and keeps no answer. Entry 65: an About menu exists (the running version, Check for Updates); the Help menu and About's credits do not. |
 | 2026-12-10 | minor | Entry 95: a new table on MySQL or MariaDB whose `CREATE TABLE` answer was lost may stay, empty, and the failure names no `leftTable`. |
 | 2026-12-10 | minor | Entry 94: the MariaDB `--ssl-fp` refusal applies wherever dbee would give the tool the certificate its connection accepted; the tools run in the `.deb`, `.rpm`, AppImage and `.tar.gz` builds. Entry 95: a killed export or SQLite import leaves its part file; a file that appeared at a later table's destination is never replaced; so is one that appeared at the destination of one table or a query result while it ran, which fails with the overwrite question's words. |
 | 2026-12-10 | minor | Entry 95: a part file an export could not remove (a folder that became read-only) stays and nothing names it; its name is `.dbee-<process id>-<n>.dbee-part`. |

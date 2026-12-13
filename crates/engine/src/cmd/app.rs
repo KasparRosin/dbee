@@ -1,10 +1,10 @@
 //! `app.checkForUpdates`, `app.update` and `app.setUpdateCheck`: the update check and the update
 //! button's action.
 //!
-//! - `app.checkForUpdates {}` asks for the newest release now, as a job, and answers
-//!   `{checked: true, current, latest, available, update}`; its failure is the job's error (code
-//!   `update`). It is disabled in a run that never checks (a test, an isolated run, a development
-//!   build), and `busy` while a check runs.
+//! - `app.checkForUpdates {}` (About ▸ Check for Updates) asks for the newest release now, as a
+//!   job, and answers `{checked: true, current, latest, available, update}`; its failure is the
+//!   job's error (code `update`). It is disabled in a run that never checks (a test, an isolated
+//!   run, a development build), and `busy` while a check runs.
 //! - `app.update {}` does what the update button does. For an offer that opens the release's
 //!   page it answers `{action: "openPage", url}` and opens nothing: only the window, for a click
 //!   on its button, opens the page. For an offer dbee installs itself it starts the install as a
@@ -26,6 +26,9 @@ const SET_CHECK: &str = "app.setUpdateCheck";
 /// Why a run without an update checker cannot check.
 pub const CHECKS_OFF: &str = "update checks are off in this run";
 
+/// Why a check cannot start while another runs, the automatic one included (`busy`).
+pub const CHECK_RUNNING: &str = "an update check is running";
+
 /// Why `app.update` cannot run with no offer.
 pub const NO_UPDATE: &str = "no update is available";
 
@@ -33,7 +36,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
         id: CHECK,
         label: "Check for Updates",
-        menu: &[],
+        menu: &["About"],
         shortcut: None,
         params: "{}",
         enabled: can_check,
@@ -75,7 +78,7 @@ fn can_update(s: &Session) -> Result<(), String> {
 
 fn check(s: &mut Session, _: &Json) -> Result<Outcome, EngineError> {
     if s.jobs.is_running_label(CHECK) {
-        return Err(EngineError::Busy("an update check is running".into()));
+        return Err(EngineError::Busy(CHECK_RUNNING.into()));
     }
     s.start_update_check(false).map(Outcome::Started).ok_or_else(|| disabled(CHECKS_OFF))
 }
