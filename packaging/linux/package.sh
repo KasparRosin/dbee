@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and package dbee for Linux (<arch> is x86_64 or aarch64):
+# Build and package dbee for Linux (<arch> is the build machine's, x86_64 or aarch64):
 #
 #   $DIST/dbee-<version>-linux-<arch>.AppImage  any distro with glibc >= the build host's
 #   $DIST/dbee-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)

@@ -43,7 +43,7 @@ pub enum Os {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
     pub os: Os,
-    /// The binary's `target_arch`: `x86_64`, `aarch64`, `x86`.
+    /// The binary's `target_arch`, such as `x86_64`, `aarch64` or `x86`; a build from source may have any other.
     pub arch: &'static str,
 }
 
@@ -458,7 +458,7 @@ mod tests {
         assert!(!is_development_build(Path::new("dbee"), &has(&[])));
     }
 
-    const ARCHES: [&str; 3] = ["x86_64", "aarch64", "x86"];
+    const ARCHES: [&str; 4] = ["x86_64", "aarch64", "x86", "riscv64"];
 
     fn platforms() -> Vec<Platform> {
         let mut all = Vec::new();
@@ -518,9 +518,11 @@ mod tests {
             (InstallKind::MacApp, on(Os::MacOs, "x86_64"), Some("dbee-0.5.0-macos-universal.dmg")),
             // No file of its own.
             (InstallKind::Unknown, on(Os::Linux, "x86_64"), None),
+            (InstallKind::Deb, on(Os::Linux, "riscv64"), None),
             (InstallKind::Tar, on(Os::FreeBsd, "aarch64"), None),
             (InstallKind::Deb, on(Os::Windows, "x86_64"), None),
             (InstallKind::Msi, on(Os::Linux, "x86_64"), None),
+            (InstallKind::Msi, on(Os::Windows, "riscv64"), None),
             (InstallKind::MacApp, on(Os::Linux, "x86_64"), None),
             (InstallKind::Tar, on(Os::Other, "x86_64"), None),
         ] {
@@ -564,9 +566,11 @@ mod tests {
         let action = |kind, platform| offer(&from, &to, kind, platform, &repo, true).unwrap().action;
         assert_eq!(action(InstallKind::Deb, linux), Action::Install { asset: "dbee-0.4.0-linux-x86_64.deb".into() });
         assert_eq!(action(InstallKind::AppImage, linux), Action::Install { asset: "dbee-0.4.0-linux-x86_64.AppImage".into() });
-        // Flatpak and an unknown install are kept up to date by something else.
-        for kind in [InstallKind::Flatpak, InstallKind::Unknown] {
-            assert!(matches!(action(kind, linux), Action::OpenPage { .. }), "{kind:?}");
+        // Flatpak and an unknown install are kept up to date by something else; an architecture with no release has no file.
+        for (kind, platform) in
+            [(InstallKind::Flatpak, linux), (InstallKind::Unknown, linux), (InstallKind::AppImage, Platform { os: Os::Linux, arch: "riscv64" })]
+        {
+            assert!(matches!(action(kind, platform), Action::OpenPage { .. }), "{kind:?}");
         }
     }
 }
