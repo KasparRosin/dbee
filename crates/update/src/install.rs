@@ -43,7 +43,7 @@ pub enum Os {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Platform {
     pub os: Os,
-    /// The binary's `target_arch`: `x86_64`, `aarch64`, `x86`, `riscv64`.
+    /// The binary's `target_arch`: `x86_64`, `aarch64`, `x86`.
     pub arch: &'static str,
 }
 
@@ -73,7 +73,6 @@ impl Platform {
             (Os::Windows, "x86") => Some("x86"),
             (Os::Linux, "x86_64") | (Os::FreeBsd, "x86_64") => Some("x86_64"),
             (Os::Linux, "aarch64") => Some("aarch64"),
-            (Os::Linux, "riscv64") => Some("riscv64"),
             _ => None,
         }
     }
@@ -249,8 +248,8 @@ pub fn is_development_build(exe: &Path, exists: &dyn Fn(&Path) -> bool) -> bool 
 pub fn asset_name(kind: InstallKind, platform: Platform, version: &Version) -> Option<String> {
     let (os, arch) = (platform.asset_os()?, platform.asset_arch()?);
     let ext = match (kind, platform.os) {
-        (InstallKind::Flatpak, Os::Linux) if platform.arch != "riscv64" => "flatpak",
-        (InstallKind::AppImage, Os::Linux) if platform.arch != "riscv64" => "AppImage",
+        (InstallKind::Flatpak, Os::Linux) => "flatpak",
+        (InstallKind::AppImage, Os::Linux) => "AppImage",
         (InstallKind::Deb, Os::Linux) => "deb",
         (InstallKind::Rpm, Os::Linux) => "rpm",
         (InstallKind::Tar, Os::Linux | Os::FreeBsd) => "tar.gz",
@@ -459,7 +458,7 @@ mod tests {
         assert!(!is_development_build(Path::new("dbee"), &has(&[])));
     }
 
-    const ARCHES: [&str; 4] = ["x86_64", "aarch64", "x86", "riscv64"];
+    const ARCHES: [&str; 3] = ["x86_64", "aarch64", "x86"];
 
     fn platforms() -> Vec<Platform> {
         let mut all = Vec::new();
@@ -482,7 +481,6 @@ mod tests {
         for platform in platforms() {
             for kind in InstallKind::ALL {
                 if let Some(name) = asset_name(kind, platform, &v) {
-                    // The only names a pick makes that no release has: riscv64 builds exist for Linux alone.
                     assert!(manifest.asset(&name).is_some(), "{kind:?} on {platform:?} picks {name}, which no release has");
                     if !picked.contains(&name) {
                         picked.push(name);
@@ -504,11 +502,8 @@ mod tests {
         for (kind, platform, name) in [
             (InstallKind::Deb, on(Os::Linux, "x86_64"), Some("dbee-0.5.0-linux-x86_64.deb")),
             (InstallKind::Deb, on(Os::Linux, "aarch64"), Some("dbee-0.5.0-linux-aarch64.deb")),
-            (InstallKind::Deb, on(Os::Linux, "riscv64"), Some("dbee-0.5.0-linux-riscv64.deb")),
             (InstallKind::Rpm, on(Os::Linux, "x86_64"), Some("dbee-0.5.0-linux-x86_64.rpm")),
-            (InstallKind::Rpm, on(Os::Linux, "riscv64"), Some("dbee-0.5.0-linux-riscv64.rpm")),
             (InstallKind::Tar, on(Os::Linux, "aarch64"), Some("dbee-0.5.0-linux-aarch64.tar.gz")),
-            (InstallKind::Tar, on(Os::Linux, "riscv64"), Some("dbee-0.5.0-linux-riscv64.tar.gz")),
             (InstallKind::Tar, on(Os::FreeBsd, "x86_64"), Some("dbee-0.5.0-freebsd-x86_64.tar.gz")),
             (InstallKind::AppImage, on(Os::Linux, "x86_64"), Some("dbee-0.5.0-linux-x86_64.AppImage")),
             (InstallKind::AppImage, on(Os::Linux, "aarch64"), Some("dbee-0.5.0-linux-aarch64.AppImage")),
@@ -523,12 +518,9 @@ mod tests {
             (InstallKind::MacApp, on(Os::MacOs, "x86_64"), Some("dbee-0.5.0-macos-universal.dmg")),
             // No file of its own.
             (InstallKind::Unknown, on(Os::Linux, "x86_64"), None),
-            (InstallKind::AppImage, on(Os::Linux, "riscv64"), None),
-            (InstallKind::Flatpak, on(Os::Linux, "riscv64"), None),
             (InstallKind::Tar, on(Os::FreeBsd, "aarch64"), None),
             (InstallKind::Deb, on(Os::Windows, "x86_64"), None),
             (InstallKind::Msi, on(Os::Linux, "x86_64"), None),
-            (InstallKind::Msi, on(Os::Windows, "riscv64"), None),
             (InstallKind::MacApp, on(Os::Linux, "x86_64"), None),
             (InstallKind::Tar, on(Os::Other, "x86_64"), None),
         ] {
@@ -572,11 +564,9 @@ mod tests {
         let action = |kind, platform| offer(&from, &to, kind, platform, &repo, true).unwrap().action;
         assert_eq!(action(InstallKind::Deb, linux), Action::Install { asset: "dbee-0.4.0-linux-x86_64.deb".into() });
         assert_eq!(action(InstallKind::AppImage, linux), Action::Install { asset: "dbee-0.4.0-linux-x86_64.AppImage".into() });
-        // Flatpak and an unknown install are kept up to date by something else; riscv64 has no AppImage.
-        for (kind, platform) in
-            [(InstallKind::Flatpak, linux), (InstallKind::Unknown, linux), (InstallKind::AppImage, Platform { os: Os::Linux, arch: "riscv64" })]
-        {
-            assert!(matches!(action(kind, platform), Action::OpenPage { .. }), "{kind:?}");
+        // Flatpak and an unknown install are kept up to date by something else.
+        for kind in [InstallKind::Flatpak, InstallKind::Unknown] {
+            assert!(matches!(action(kind, linux), Action::OpenPage { .. }), "{kind:?}");
         }
     }
 }

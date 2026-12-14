@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and package dbee for Linux (<arch> is x86_64 or aarch64, or riscv64 when cross-compiling):
+# Build and package dbee for Linux (<arch> is x86_64 or aarch64):
 #
 #   $DIST/dbee-<version>-linux-<arch>.AppImage  any distro with glibc >= the build host's
 #   $DIST/dbee-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
@@ -35,9 +35,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-ARCH="${CROSS_ARCH:-$(uname -m)}"
+ARCH="$(uname -m)"
 case "$ARCH" in
-  riscv64) DEB_ARCH=riscv64 ;;
   x86_64) DEB_ARCH=amd64 ;;
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
@@ -47,13 +46,9 @@ BASENAME="dbee-$VERSION-linux-$ARCH"
 echo "==> dbee $VERSION for Linux $ARCH ($FORMATS)"
 
 if [ "$SKIP_BUILD" = 0 ]; then
-  if [ -n "${CROSS_TARGET:-}" ]; then
-    (cd "$ROOT" && cargo build --release --locked -p dbee -p dbee-cli --target "$CROSS_TARGET")
-  else
-    (cd "$ROOT" && cargo build --release --locked -p dbee -p dbee-cli)
-  fi
+  (cd "$ROOT" && cargo build --release --locked -p dbee -p dbee-cli)
 fi
-BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
+BIN="$CARGO_TARGET_DIR/release"
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
@@ -61,7 +56,7 @@ rm -rf "$WORK"
 # ---- stage an FHS tree (shared by every format) -------------------------------------------------
 install -Dm755 "$BIN/dbee" "$STAGE/usr/bin/dbee"
 install -Dm755 "$BIN/dbee-cli" "$STAGE/usr/bin/dbee-cli"
-"${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/dbee" "$STAGE/usr/bin/dbee-cli" 2>/dev/null || true
+strip "$STAGE/usr/bin/dbee" "$STAGE/usr/bin/dbee-cli" 2>/dev/null || true
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$DBEE_BUILD_DATE/g" \
@@ -189,10 +184,6 @@ if has appimage; then
   fi
 fi
 
-if [ -z "${CROSS_TARGET:-}" ]; then
-  "$STAGE/usr/bin/dbee-cli" --version
-elif [ -n "${EMULATOR:-}" ]; then
-  "$EMULATOR" "$STAGE/usr/bin/dbee-cli" --version
-fi
+"$STAGE/usr/bin/dbee-cli" --version
 echo "==> done"
 ls -lh "$DIST"

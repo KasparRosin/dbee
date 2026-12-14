@@ -331,66 +331,10 @@ jobs:
           path: dist/release/*
           if-no-files-found: error
 
-  linux-riscv64:
-    name: Linux riscv64
-    needs: version
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      RUST_BACKTRACE: 1
-      VERSION: ${{ needs.version.outputs.version }}
-      BUILD_DATE: ${{ needs.version.outputs.date }}
-      BUILD_SHA: ${{ github.sha }}
-      DBEE_VERSION: ${{ needs.version.outputs.version }}
-      DBEE_BUILD_DATE: ${{ needs.version.outputs.date }}
-      DBEE_BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust (the release in rust-toolchain.toml) and the build targets
-        shell: bash
-        run: |
-          rustup toolchain install
-          rustup target add riscv64gc-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: release-linux-riscv64
-      - name: Apply version override
-        if: inputs.version != ''
-        run: cargo xtask version set "$VERSION"
-      - uses: ./.github/actions/install-riscv64-cross
-      - name: Install nfpm (SHA256-verified)
-        uses: ./.github/actions/install-nfpm
-        with:
-          nfpm-version: 2.47.0
-          deb-arch: amd64
-      - name: Build and package (deb, rpm, tar.gz)
-        env:
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-          PKG_CONFIG_SYSROOT_DIR: /
-          PKG_CONFIG_PATH: /usr/lib/riscv64-linux-gnu/pkgconfig:/usr/share/pkgconfig
-          PKG_CONFIG_ALLOW_CROSS: "1"
-          CROSS_ARCH: riscv64
-          CROSS_TARGET: riscv64gc-unknown-linux-gnu
-          CROSS_COMPILE: riscv64-linux-gnu-
-          EMULATOR: qemu-riscv64
-          QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
-        run: packaging/linux/package.sh --formats "deb rpm tar"
-      - name: Check the packages
-        run: |
-          dpkg-deb --info dist/release/*-linux-riscv64.deb
-          dpkg-deb --contents dist/release/*-linux-riscv64.deb | grep -E 'usr/bin/|metainfo|applications'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-linux-riscv64
-          path: dist/release/*
-          if-no-files-found: error
-
   release:
     name: Draft GitHub Release
     if: "!cancelled() && !contains(needs.*.result, 'failure')"
-    needs: [version, macos, windows, linux, linux-riscv64, flatpak, freebsd]
+    needs: [version, macos, windows, linux, flatpak, freebsd]
     runs-on: ubuntu-latest
     environment: release
     permissions:
