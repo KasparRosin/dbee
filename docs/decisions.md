@@ -17,7 +17,7 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 ## 2026-10-15: Full platform matrix
 
 - **Decision:** Linux x86_64, aarch64 and riscv64; macOS universal; Windows x64, x86 and arm64; FreeBSD.
-- **Superseded in part** on 2026-12-14 by "Linux riscv64 is no longer built" below: riscv64 is out of the matrix from 0.4.1.
+- **Superseded in part** on 2026-12-14 by "Linux riscv64 is no longer built" below: riscv64 is out of the matrix from 0.4.1. The line above is what was decided then.
 - **Why:** A database client is used on whatever machine the developer has, and a pure-Rust stack makes the wide matrix cheap.
 
 ## 2026-10-15: Signing is optional
@@ -508,5 +508,5 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 ## 2026-12-14: Linux riscv64 is no longer built
 
 - **Decision:** From 0.4.1 a release has no Linux riscv64 files; 0.4.0 is the last with them. The Linux builds are x86_64 and aarch64.
-- **Why:** It was the one build that was cross-compiled and only checked through an emulator, it was never installed or run on hardware, and no user is known. Its toolchain install failed the 0.4.1 release build on 2026-12-13.
+- **Why:** It was the only Linux build that was cross-compiled, and its binary was only ever run under an emulator (`dbee-cli --version`); it was never installed or run on hardware, and no user is known. Its toolchain install failed the 0.4.1 release build on 2026-12-13.
 - **Replaces:** the riscv64 part of "Full platform matrix" (2026-10-15).
