@@ -1,6 +1,6 @@
 # Decisions
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (the update check runs at every start and every hour and keeps no answer; About ▸ Check for Updates; the 2026-11-23 timing marked replaced)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-14 · **Change:** minor (Linux riscv64 is no longer built; the 2026-10-15 platform matrix marked superseded in part)
 
 Significant decisions, newest last. Add an entry for every significant dependency, platform or process choice.
 
@@ -17,6 +17,7 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 ## 2026-10-15: Full platform matrix
 
 - **Decision:** Linux x86_64, aarch64 and riscv64; macOS universal; Windows x64, x86 and arm64; FreeBSD.
+- **Superseded in part** on 2026-12-14 by "Linux riscv64 is no longer built" below: riscv64 is out of the matrix from 0.4.1.
 - **Why:** A database client is used on whatever machine the developer has, and a pure-Rust stack makes the wide matrix cheap.
 
 ## 2026-10-15: Signing is optional
@@ -503,3 +504,9 @@ Significant decisions, newest last. Add an entry for every significant dependenc
 - **Why:** a copy restarted within six hours of its last answer missed a release published in between, found after publishing 0.4.0. An hourly check lets a copy left open learn of a release within the hour, and without a kept answer a start always checks. The retry covers a start before the network is up; once only, so a failure that lasts does not ask twelve times an hour; and a check by hand leaves a waiting retry in place so that one click on a start without a network does not leave the copy with no offer for an hour after the network is back. The wall clock covers a laptop that slept, whose monotonic clock stands still, with a floor of five minutes so that a clock stepped forward again and again starts no checks back to back. A release of dbee never has build metadata, and its text would reach the window. A fresh TLS session per check keeps one run's hourly checks from being tied together across networks by a session ticket. The workspace had no place that named the running version, and a check by hand needs somewhere to be asked. The 2026-11-23 reasoning against an async client holds for one small request an hour as it did for one a day.
 - **What it tells GitHub:** the machine's address, as any request does, and `User-Agent: dbee/<version>`, at every start, every hour the app is open, five minutes after the first of a row of checks that got no answer, after a wake from sleep when an hour has passed, soon after the setting is turned on, and whenever About ▸ Check for Updates is chosen. Nothing else: no id, no cookie, nothing about the machine or its databases. The timing shows when dbee was started and, to within the hour, how long it stayed open, and every check counts as a download of `SHA256SUMS.txt`.
 - **Replaces:** "When it runs" in the 2026-11-23 decision on the update check.
+
+## 2026-12-14: Linux riscv64 is no longer built
+
+- **Decision:** From 0.4.1 a release has no Linux riscv64 files; 0.4.0 is the last with them. The Linux builds are x86_64 and aarch64.
+- **Why:** It was the one build that was cross-compiled and only checked through an emulator, it was never installed or run on hardware, and no user is known. Its toolchain install failed the 0.4.1 release build on 2026-12-13.
+- **Replaces:** the riscv64 part of "Full platform matrix" (2026-10-15).

@@ -1,6 +1,6 @@
 # Installing dbee
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (updates: the check runs at every start and every hour, nothing is kept between runs; About ▸ Check for Updates)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-14 · **Change:** minor (the Linux heading no longer names riscv64)
 
 Downloads are on the [Releases page](https://github.com/KasparRosin/dbee/releases). Each file is named `dbee-<version>-<platform>-<arch>.<ext>`; pick the one for your system below.
 
@@ -33,7 +33,7 @@ The command-line tool is `dbee-cli-<version>-macos-universal.zip`.
 
 If SmartScreen says "Windows protected your PC", choose **More info**, then **Run anyway**.
 
-## Linux (x86_64 and aarch64; riscv64 as `.deb`, `.rpm` and `.tar.gz`)
+## Linux (x86_64 and aarch64)
 
 | File | Install |
 |---|---|

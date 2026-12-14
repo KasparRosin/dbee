@@ -1,6 +1,6 @@
 # Releasing dbee
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (status: eight releases are published, up to `v0.4.0`)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-14 · **Change:** minor (the Linux riscv64 row removed from what gets built)
 
 Every push to the `release` branch runs `.github/workflows/release.yml`. The workflow builds installers for macOS, Windows, Linux and FreeBSD and creates or updates a **draft** GitHub Release named `v<version>`, the tag alone. Nobody sees a draft until the owner publishes it. The workflows use no shared tooling from outside this repository; third-party actions are pinned to commit SHAs.
 
@@ -37,7 +37,6 @@ Pushing to `release` again before you publish rebuilds the same draft and replac
 | Windows x86 | `dbee-<v>-windows-x86.msi`, `dbee-<v>-windows-x86-portable.zip` |
 | Linux x86_64 | `dbee-<v>-linux-x86_64.{AppImage,AppImage.zsync,flatpak,deb,rpm,tar.gz}` |
 | Linux aarch64 | `dbee-<v>-linux-aarch64.{AppImage,AppImage.zsync,flatpak,deb,rpm,tar.gz}` |
-| Linux riscv64 | `dbee-<v>-linux-riscv64.{deb,rpm,tar.gz}` (cross-compiled) |
 | FreeBSD x86_64 | `dbee-<v>-freebsd-x86_64.tar.gz` (built in a FreeBSD VM by the `freebsd` job of `release.yml`) |
 | All | `SHA256SUMS.txt` and its signature, `SHA256SUMS.txt.sig` |
 
