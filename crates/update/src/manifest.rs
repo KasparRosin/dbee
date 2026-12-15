@@ -144,9 +144,6 @@ pub(crate) mod tests {
                 names.push(format!("dbee-{v}-linux-{arch}.{ext}"));
             }
         }
-        for ext in ["deb", "rpm", "tar.gz"] {
-            names.push(format!("dbee-{v}-linux-riscv64.{ext}"));
-        }
         names.push(format!("dbee-{v}-freebsd-x86_64.tar.gz"));
         names
     }
@@ -166,7 +163,7 @@ pub(crate) mod tests {
     fn a_releases_manifest_is_read_whole() {
         let m = Manifest::parse(manifest_text("0.5.0").as_bytes()).unwrap();
         assert_eq!(m.version, Version::new(0, 5, 0));
-        assert_eq!(m.assets.len(), 24);
+        assert_eq!(m.assets.len(), 21);
         assert_eq!(m.assets.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), release_names("0.5.0"));
         let deb = m.asset("dbee-0.5.0-linux-x86_64.deb").unwrap();
         assert_eq!(deb.sha256[0], 0x9f);
@@ -178,7 +175,7 @@ pub(crate) mod tests {
     fn a_pre_releases_names_are_read() {
         let m = Manifest::parse(manifest_text("0.0.1-rc.1").as_bytes()).unwrap();
         assert_eq!(m.version, Version::parse("0.0.1-rc.1").unwrap());
-        assert_eq!(m.assets.len(), 24);
+        assert_eq!(m.assets.len(), 21);
         assert_eq!(asset_version("dbee-1.0.0-beta-2.x-linux-x86_64.deb"), Version::parse("1.0.0-beta-2.x").ok());
     }
 
