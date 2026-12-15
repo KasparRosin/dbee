@@ -1,16 +1,16 @@
 //! The menu bar, built from the commands' `menu` paths ([`DbeeApp::commands`]: the engine's and
 //! the UI-only ones): File, Edit, View, Query and About in that order ([`MENUS`]), then any other
 //! top menu a command names, each listing its commands in registry order, a deeper path as a
-//! submenu. About lists Check for Updates with the running version, the number alone (`0.5.0`),
-//! in one keycap where a shortcut's keys go, and read out as the entry's value; the entry is off
-//! while any check runs, the automatic one too, with the engine's reason ([`CHECK_RUNNING`]). Edit
-//! lists its commands in groups, a line between each: Undo, Redo | Copy, Select All | Apply,
-//! Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…, Export
-//! Tables…, Import into Table…, Import as New Table… | Export Database…, Import Database… | Quick
-//! Search; a group with none of its commands registered leaves no line. The export and import
-//! entries say why they are off in plain sentences, Export Table… and Import into Table… are off
-//! without a table tab, and Export Tables… without a schema or a table selected in the tree
-//! ([`crate::transfers::file_menu`]).
+//! submenu. About lists Check for Updates with the running version, the number alone
+//! (`<version>`), in one keycap where a shortcut's keys go, and as the entry's accessibility value
+//! and description; the entry is off while any check runs, the automatic one too, with the
+//! engine's reason ([`CHECK_RUNNING`]). Edit lists its commands in groups, a line between each:
+//! Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab, Close Tab | Connect,
+//! Disconnect | Export Table…, Export Tables…, Import into Table…, Import as New Table… | Export
+//! Database…, Import Database… | Quick Search; a group with none of its commands registered
+//! leaves no line. The export and import entries say why they are off in plain sentences, Export
+//! Table… and Import into Table… are off without a table tab, and Export Tables… without a schema
+//! or a table selected in the tree ([`crate::transfers::file_menu`]).
 //!
 //! An entry shows its label and its shortcut's keys, and is enabled as the command is now;
 //! hovering a disabled entry shows why. A menu with a chosen entry (View > Theme) marks it in a

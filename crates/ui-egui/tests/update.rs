@@ -416,8 +416,8 @@ fn assert_toast(ui: &mut Ui, failed: bool) {
 
 /// About has no heading: Check for Updates is its first row, with the running version alone in
 /// one keycap, in its value as `version` (never as its shortcut) and in its accessibility node as
-/// the entry's value, in a run that checks and in one that never does (the entry off, with its
-/// reason). How a keycap looks, off or on, is the menu item's own test.
+/// the entry's value and description, in a run that checks and in one that never does (the entry
+/// off, with its reason). How a keycap looks, off or on, is the menu item's own test.
 #[test]
 fn about_offers_check_for_updates_with_the_version_in_a_keycap() {
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -462,9 +462,9 @@ fn about_offers_check_for_updates_with_the_version_in_a_keycap() {
         assert_eq!(held, [VERSION.to_uppercase()], "{at}: the version alone, in the keycap");
         let node = ui.harness.get_by_label("Check for Updates").accesskit_node();
         assert_eq!(
-            (node.role(), node.value(), node.is_disabled()),
-            (egui::accesskit::Role::Button, Some(VERSION.to_owned()), why.is_some()),
-            "{at}: read out as the entry's value"
+            (node.role(), node.label(), node.value(), node.description(), node.is_disabled()),
+            (egui::accesskit::Role::Button, Some("Check for Updates".to_owned()), Some(VERSION.to_owned()), Some(VERSION.to_owned()), why.is_some()),
+            "{at}: the version as the entry's accessibility value and description"
         );
     }
 }

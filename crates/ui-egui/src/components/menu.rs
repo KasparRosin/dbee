@@ -72,7 +72,8 @@ pub struct Item<'a> {
     label: &'a str,
     /// What its keycaps hold, one each.
     caps: Vec<&'a str>,
-    /// What it reads out as its value: its [`Item::keycap`]'s text (a shortcut's keys are not).
+    /// Its [`Item::keycap`]'s text, which its accessibility node carries as its value and its
+    /// description (a shortcut's keys give it neither).
     value: Option<&'a str>,
     destructive: bool,
     choice: Option<bool>,
@@ -107,8 +108,9 @@ impl<'a> Item<'a> {
     }
 
     /// `text` in one keycap where a shortcut's keys go, whatever it holds (a `+` too): a value
-    /// beside the words, not keys (About's version), so it is also read out as the item's value.
-    /// It and [`Item::shortcut`] set the same keycaps: the later call replaces the earlier.
+    /// beside the words, not keys (About's version), so the item's accessibility node also carries
+    /// it, as its value and its description. It and [`Item::shortcut`] set the same keycaps: the
+    /// later call replaces the earlier.
     pub fn keycap(mut self, text: &'a str) -> Item<'a> {
         self.caps = vec![text];
         self.value = Some(text);
@@ -190,6 +192,9 @@ impl Widget for Item<'_> {
             info.current_text_value = self.value.map(str::to_owned);
             info
         });
+        if let Some(text) = self.value {
+            ui.ctx().accesskit_node_builder(r.id, |node| node.set_description(text));
+        }
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
             return r;
@@ -558,6 +563,28 @@ mod tests {
                 assert_eq!(drawn, [(TEXT.to_uppercase(), if off { t.text_faint } else { t.text_muted })], "{at_}: all of it, in the keycap");
             }
         }
+    }
+
+    #[test]
+    fn only_a_keycap_gives_the_items_node_a_value_and_a_description() {
+        // A keycap's text is the node's value and description; a shortcut's keys give neither,
+        // and a later `shortcut` takes the keycap's text away.
+        use egui_kittest::kittest::NodeT;
+        let mut h = harness(egui::Theme::Light, (), |ui, _| {
+            column(ui, |ui| {
+                ui.add(Item::new("Check for Updates").keycap("0.5.0"));
+                ui.add(Item::new("Undo").shortcut("Ctrl+Z"));
+                ui.add(Item::new("Redo").keycap("0.5.0").shortcut("Ctrl+Y"));
+            });
+        });
+        h.run();
+        let node = |label: &str| {
+            let n = h.get_by_label(label).accesskit_node();
+            (n.value(), n.description())
+        };
+        assert_eq!(node("Check for Updates"), (Some("0.5.0".to_owned()), Some("0.5.0".to_owned())), "a keycap's text");
+        assert_eq!(node("Undo"), (None, None), "a shortcut's keys: neither");
+        assert_eq!(node("Redo"), (None, None), "a later shortcut takes the keycap's text away");
     }
 
     /// What an item looks like: its ground and its words' colours.
