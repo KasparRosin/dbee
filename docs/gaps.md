@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-15 · **Change:** minor (entry 65: the About menu has no heading, Check for Updates shows the version) · **Target:** Beekeeper Studio 5.5.7
+> **Last reviewed:** 2026-11-08 · **Last updated:** 2026-12-15 · **Change:** minor (entry 65: About holds only Check for Updates, which shows the version in a keycap) · **Target:** Beekeeper Studio 5.5.7
 
 Ranked by user impact; pick from the top. Each entry says what is missing or limited, the evidence a reviewer can rerun, who it hurts and an estimate. Hours are agent wall-clock hours, **estimated**. Timings are **measured**, in a dev build (the workspace's dev profile: dbee's crates at opt-level 1, dependencies at 2). They are quoted from [`target-app-parity.md`](target-app-parity.md), "Performance", which holds every measurement with its machine, runs and load averages.
 
@@ -519,9 +519,9 @@ None open. Entry 1, no export or import of files, is dropped: file export and im
 - **Impact:** small: it fails loudly, flagging a colour in test code, never quietly letting one through in drawing code.
 - **Estimate:** 0.5 h (estimated).
 
-### 65. No Help menu; About holds only the version and Check for Updates (F)
+### 65. No Help menu; About holds only Check for Updates (F)
 
-- **Exists:** an About menu after Query: its only entry, Check for Updates, asks for a newer release by hand and shows the running version in a keycap at its right (2026-12-11).
+- **Exists:** an About menu after Query: its only entry, Check for Updates, asks for a newer release by hand and shows the running version in a keycap at its right (2026-12-11; the keycap 2026-12-15).
 - **Missing:** a Help menu, and About's Contributors and Models ([`contributors.md`](contributors.md)), which are planned and not designed.
 - **Evidence:** the menu bar has File, Edit, View, Query and About (`MENUS`, `crates/ui-egui/src/menu.rs`).
 - **Impact:** small: the version and the manual check are in the workspace; there is no help to open and no credits to read.

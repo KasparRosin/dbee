@@ -1,8 +1,8 @@
 # Contributors in the About window
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-15 · **Change:** trivial (the About menu's wording: Check for Updates carries the version)
+> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-12-11 · **Change:** minor (the About menu exists; the credits are still planned)
 
-The About window will credit everyone who contributed to dbee. **(planned: the About menu exists, with Check for Updates and the running version, but not these lists; the data files and `cargo xtask contributors` do.)**
+The About window will credit everyone who contributed to dbee. **(planned: the About menu exists, with the running version and Check for Updates, but not these lists; the data files and `cargo xtask contributors` do.)**
 
 ## What the About window will show
 

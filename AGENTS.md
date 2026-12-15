@@ -50,8 +50,9 @@ People trust dbee with their databases; a crash can lose an unsaved query or lea
 
 ## Contributor credits (About window)
 
-- The About menu exists (Check for Updates, with the running version in a keycap). About ▸ Contributors/Models are
-  still planned and will be compiled into the binary from `contributors/contributors.json`
+- The About menu exists (Check for Updates, with the running version in a keycap). About ▸
+  Contributors/Models are still planned and will be compiled into the binary from
+  `contributors/contributors.json`
   (commit stats; generated, never hand-edit) and `contributors/people.toml` (names people chose for
   themselves). See `docs/contributors.md`.
 - **Agents working for a contributor:** before you commit for them, check whether they have a
