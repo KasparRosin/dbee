@@ -1,15 +1,16 @@
 //! The menu bar, built from the commands' `menu` paths ([`DbeeApp::commands`]: the engine's and
 //! the UI-only ones): File, Edit, View, Query and About in that order ([`MENUS`]), then any other
 //! top menu a command names, each listing its commands in registry order, a deeper path as a
-//! submenu. About lists Check for Updates under the running version (`dbee <version>`), a heading
-//! in `label` capitals that takes no focus; the entry is off while any check runs, the automatic
-//! one too, with the engine's reason ([`CHECK_RUNNING`]). Edit lists its commands in groups, a
-//! line between each: Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab,
-//! Close Tab | Connect, Disconnect | Export Table…, Export Tables…, Import into Table…, Import as
-//! New Table… | Export Database…, Import Database… | Quick Search; a group with none of its
-//! commands registered leaves no line. The export and import entries say why they are off in
-//! plain sentences, Export Table… and Import into Table… are off without a table tab, and Export
-//! Tables… without a schema or a table selected in the tree ([`crate::transfers::file_menu`]).
+//! submenu. About lists Check for Updates with the running version, the number alone
+//! (`<version>`), in one keycap where a shortcut's keys go, and as the entry's accessibility value
+//! and description; the entry is off while any check runs, the automatic one too, with the
+//! engine's reason ([`CHECK_RUNNING`]). Edit lists its commands in groups, a line between each:
+//! Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab, Close Tab | Connect,
+//! Disconnect | Export Table…, Export Tables…, Import into Table…, Import as New Table… | Export
+//! Database…, Import Database… | Quick Search; a group with none of its commands registered
+//! leaves no line. The export and import entries say why they are off in plain sentences, Export
+//! Table… and Import into Table… are off without a table tab, and Export Tables… without a schema
+//! or a table selected in the tree ([`crate::transfers::file_menu`]).
 //!
 //! An entry shows its label and its shortcut's keys, and is enabled as the command is now;
 //! hovering a disabled entry shows why. A menu with a chosen entry (View > Theme) marks it in a
@@ -24,9 +25,10 @@
 //! ([`DbeeApp::update_clicked`]).
 //!
 //! Automation ids: `menu-<Top>` for the top menus (`menu-File`) and `menu-<command id>` for the
-//! entries (`menu-tab.newQuery`), with the value `{label, shortcut, why?, checked?}`; a submenu's
-//! button is tagged with its path (`menu-View-Theme`), and About's heading `menu-About-version`,
-//! with its words as written. Entries are drawn (and tagged) only while their menu is open.
+//! entries (`menu-tab.newQuery`), with the value `{label, shortcut, version?, why?, checked?}`,
+//! `version` on Check for Updates alone: the version its keycap shows, which is not a shortcut
+//! (`shortcut` stays `null`). A submenu's button is tagged with its path (`menu-View-Theme`).
+//! Entries are drawn (and tagged) only while their menu is open.
 
 use dbee_engine::cmd::app::CHECK_RUNNING;
 use dbee_engine::{CommandInfo, Json};
@@ -34,7 +36,7 @@ use egui::containers::menu::MenuBar;
 use serde_json::json;
 
 use crate::DbeeApp;
-use crate::app::{CHECK_FOR_UPDATES, Origin, VERSION_WORDS};
+use crate::app::{CHECK_FOR_UPDATES, Origin, VERSION};
 use crate::automation::Tags;
 use crate::components::menu::{self, Item};
 use crate::components::tooltip::Hint;
@@ -207,13 +209,8 @@ fn rows<'a>(commands: &'a [CommandInfo], path: &[&str]) -> Vec<Row<'a>> {
     grouped
 }
 
-/// The entries under menu `path` ([`rows`]); About's under the running version, a heading.
+/// The entries under menu `path` ([`rows`]).
 fn entries(ui: &mut egui::Ui, commands: &[CommandInfo], path: &[&str], checked: &str, tags: &mut Tags, chosen: &mut Option<&'static str>) {
-    if path == ["About"] {
-        let r = menu::heading(ui, VERSION_WORDS);
-        // A menu's first frame is a sizing pass, which reads every widget as disabled.
-        tags.tag_value_as("menu-About-version", &r, VERSION_WORDS, true);
-    }
     // A menu holding the chosen entry is a menu of choices: each entry has the mark's column.
     let choices = commands.iter().any(|c| c.menu == path && c.id == checked);
     for row in rows(commands, path) {
@@ -234,8 +231,12 @@ fn entries(ui: &mut egui::Ui, commands: &[CommandInfo], path: &[&str], checked: 
         if let Some(keys) = c.shortcut {
             item = item.shortcut(keys);
         }
-        let mut r = ui.add_enabled(c.enabled, item);
         let mut value = json!({ "label": c.label, "shortcut": c.shortcut });
+        if c.id == CHECK_FOR_UPDATES {
+            item = item.keycap(VERSION);
+            value["version"] = json!(VERSION);
+        }
+        let mut r = ui.add_enabled(c.enabled, item);
         if c.id == checked {
             value["checked"] = json!(true);
         }

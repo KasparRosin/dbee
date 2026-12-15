@@ -1,4 +1,5 @@
-//! A key of a shortcut, as menus show it (`Ctrl`, `Shift`, `Z`): page component `keycap`.
+//! A key of a shortcut, as menus show it (`Ctrl`, `Shift`, `Z`), or a value drawn as one key
+//! (About's version): page component `keycap`.
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Widget, WidgetInfo, WidgetType, pos2, vec2};
 

@@ -66,11 +66,15 @@ pub fn in_place<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> I
 }
 
 /// One item of a menu or popup list, 28 tall: its words, after the chosen mark's column in a menu
-/// with choices, then its keys or a submenu's arrow at the right end. Off when added with
+/// with choices, then its keycaps or a submenu's arrow at the right end. Off when added with
 /// `ui.add_enabled(false, …)`.
 pub struct Item<'a> {
     label: &'a str,
-    shortcut: Option<&'a str>,
+    /// What its keycaps hold, one each.
+    caps: Vec<&'a str>,
+    /// Its [`Item::keycap`]'s text, which its accessibility node carries as its value and its
+    /// description (a shortcut's keys give it neither).
+    value: Option<&'a str>,
     destructive: bool,
     choice: Option<bool>,
     submenu: bool,
@@ -82,12 +86,34 @@ pub struct Item<'a> {
 impl<'a> Item<'a> {
     /// `label` is drawn as written.
     pub fn new(label: &'a str) -> Item<'a> {
-        Item { label, shortcut: None, destructive: false, choice: None, submenu: false, highlighted: false, focusable: true, look: None }
+        Item {
+            label,
+            caps: Vec::new(),
+            value: None,
+            destructive: false,
+            choice: None,
+            submenu: false,
+            highlighted: false,
+            focusable: true,
+            look: None,
+        }
     }
 
-    /// `keys` as `shortcuts.rs` writes them (`Ctrl+Shift+Z`), drawn as one keycap per key.
+    /// `keys` as `shortcuts.rs` writes them (`Ctrl+Shift+Z`), drawn as one keycap per key. It
+    /// and [`Item::keycap`] set the same keycaps: the later call replaces the earlier.
     pub fn shortcut(mut self, keys: &'a str) -> Item<'a> {
-        self.shortcut = Some(keys);
+        self.caps = keys.split('+').collect();
+        self.value = None;
+        self
+    }
+
+    /// `text` in one keycap where a shortcut's keys go, whatever it holds (a `+` too): a value
+    /// beside the words, not keys (About's version), so the item's accessibility node also carries
+    /// it, as its value and its description. It and [`Item::shortcut`] set the same keycaps: the
+    /// later call replaces the earlier.
+    pub fn keycap(mut self, text: &'a str) -> Item<'a> {
+        self.caps = vec![text];
+        self.value = Some(text);
         self
     }
 
@@ -133,26 +159,23 @@ impl<'a> Item<'a> {
 impl Widget for Item<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let words = ui.painter().layout_job(Text::Button.job_as_written(self.label, Color32::PLACEHOLDER));
-        let keys: Vec<(Keycap<'_>, f32)> = self
-            .shortcut
-            .map(|k| {
-                k.split('+')
-                    .map(|key| {
-                        let cap = Keycap::new(key);
-                        let w = cap.width(ui.painter());
-                        (cap, w)
-                    })
-                    .collect()
+        let caps: Vec<(Keycap<'_>, f32)> = self
+            .caps
+            .iter()
+            .map(|text| {
+                let cap = Keycap::new(text);
+                let w = cap.width(ui.painter());
+                (cap, w)
             })
-            .unwrap_or_default();
-        let keys_w = keys.iter().map(|(_, w)| w + KEYCAP_GAP).sum::<f32>() - if keys.is_empty() { 0.0 } else { KEYCAP_GAP };
+            .collect();
+        let caps_w = caps.iter().map(|(_, w)| w + KEYCAP_GAP).sum::<f32>() - if caps.is_empty() { 0.0 } else { KEYCAP_GAP };
         let arrow = Icon::ChevronRight.size().x;
         let mut natural = 2.0 * MENU_ITEM_PAD_X + words.size().x;
         if self.choice.is_some() {
             natural += MENU_MARK + MENU_ITEM_GAP;
         }
-        if !keys.is_empty() {
-            natural += MENU_ITEM_GAP + MENU_KEYS_PAD + keys_w;
+        if !caps.is_empty() {
+            natural += MENU_ITEM_GAP + MENU_KEYS_PAD + caps_w;
         }
         if self.submenu {
             natural += MENU_ITEM_GAP + arrow;
@@ -161,10 +184,17 @@ impl Widget for Item<'_> {
         let width = if ui.layout().horizontal_justify() { ui.available_width().max(natural) } else { natural };
         let sense = if self.focusable { Sense::click() } else { Sense::CLICK };
         let (rect, r) = ui.allocate_exact_size(vec2(width, MENU_ITEM_H), sense);
-        r.widget_info(|| match self.choice {
-            Some(chosen) => WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), chosen, self.label),
-            None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label),
+        r.widget_info(|| {
+            let mut info = match self.choice {
+                Some(chosen) => WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), chosen, self.label),
+                None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label),
+            };
+            info.current_text_value = self.value.map(str::to_owned);
+            info
         });
+        if let Some(text) = self.value {
+            ui.ctx().accesskit_node_builder(r.id, |node| node.set_description(text));
+        }
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
             return r;
@@ -196,8 +226,8 @@ impl Widget for Item<'_> {
             Icon::ChevronRight.paint(&p, pos2(right - arrow / 2.0, y), if off { t.text_faint } else { t.text_muted });
             right -= arrow + MENU_ITEM_GAP;
         }
-        let mut left = right - keys_w;
-        for (cap, w) in &keys {
+        let mut left = right - caps_w;
+        for (cap, w) in &caps {
             cap.paint(&p, pos2(left, y), off);
             left += w + KEYCAP_GAP;
         }
@@ -501,6 +531,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_keycap_item_draws_its_text_in_one_keycap_as_a_shortcuts_keys() {
+        // Whatever it holds, a `+` too, it stays one keycap, drawn where a shortcut's keys end,
+        // with a key's edge, corners, height and colour, faint when off.
+        const TEXT: &str = "0.5.0-rc.1+b2";
+        for (theme, t) in both() {
+            for off in [false, true] {
+                let at_ = format!("{theme:?} off {off}");
+                let mut at = [Rect::NOTHING; 2];
+                let shapes = painted(theme, |ui| {
+                    at = column(ui, |ui| {
+                        [Item::new("Undo").shortcut("Ctrl+Z"), Item::new("Check for Updates").keycap(TEXT)]
+                            .map(|item| ui.add_enabled(!off, item).rect)
+                    });
+                });
+                let [undo, item] = at;
+                let caps = edges_in(&shapes, item, 0.0);
+                let [cap] = caps[..] else { panic!("{at_}: one keycap: {caps:?}") };
+                let z = edges_in(&shapes, undo, 0.0).last().copied().unwrap_or_else(|| panic!("{at_}: Undo's keys"));
+                assert_eq!((cap.width, cap.colour, cap.radius), (z.width, z.colour, z.radius), "{at_}: a key's edge and corners");
+                assert!(
+                    close(cap.outer.height(), z.outer.height()) && close(cap.outer.center().y, item.center().y),
+                    "{at_}: a key's height, centred"
+                );
+                assert!(close(item.right() - cap.outer.right(), undo.right() - z.outer.right()), "{at_}: ending where the keys end");
+                let drawn: Vec<(String, Color32)> =
+                    texts(&shapes).into_iter().filter(|(_, r, _)| cap.outer.contains_rect(*r)).map(|(s, _, c)| (s, c)).collect();
+                assert_eq!(drawn, [(TEXT.to_uppercase(), if off { t.text_faint } else { t.text_muted })], "{at_}: all of it, in the keycap");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_keycap_gives_the_items_node_a_value_and_a_description() {
+        // A keycap's text is the node's value and description; a shortcut's keys give neither,
+        // and a later `shortcut` takes the keycap's text away.
+        use egui_kittest::kittest::NodeT;
+        let mut h = harness(egui::Theme::Light, (), |ui, _| {
+            column(ui, |ui| {
+                ui.add(Item::new("Check for Updates").keycap("0.5.0"));
+                ui.add(Item::new("Undo").shortcut("Ctrl+Z"));
+                ui.add(Item::new("Redo").keycap("0.5.0").shortcut("Ctrl+Y"));
+            });
+        });
+        h.run();
+        let node = |label: &str| {
+            let n = h.get_by_label(label).accesskit_node();
+            (n.value(), n.description())
+        };
+        assert_eq!(node("Check for Updates"), (Some("0.5.0".to_owned()), Some("0.5.0".to_owned())), "a keycap's text");
+        assert_eq!(node("Undo"), (None, None), "a shortcut's keys: neither");
+        assert_eq!(node("Redo"), (None, None), "a later shortcut takes the keycap's text away");
     }
 
     /// What an item looks like: its ground and its words' colours.
