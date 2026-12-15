@@ -66,11 +66,12 @@ pub fn in_place<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> I
 }
 
 /// One item of a menu or popup list, 28 tall: its words, after the chosen mark's column in a menu
-/// with choices, then its keys or a submenu's arrow at the right end. Off when added with
+/// with choices, then its keycaps or a submenu's arrow at the right end. Off when added with
 /// `ui.add_enabled(false, …)`.
 pub struct Item<'a> {
     label: &'a str,
-    shortcut: Option<&'a str>,
+    /// What its keycaps hold, one each.
+    caps: Vec<&'a str>,
     destructive: bool,
     choice: Option<bool>,
     submenu: bool,
@@ -82,12 +83,19 @@ pub struct Item<'a> {
 impl<'a> Item<'a> {
     /// `label` is drawn as written.
     pub fn new(label: &'a str) -> Item<'a> {
-        Item { label, shortcut: None, destructive: false, choice: None, submenu: false, highlighted: false, focusable: true, look: None }
+        Item { label, caps: Vec::new(), destructive: false, choice: None, submenu: false, highlighted: false, focusable: true, look: None }
     }
 
     /// `keys` as `shortcuts.rs` writes them (`Ctrl+Shift+Z`), drawn as one keycap per key.
     pub fn shortcut(mut self, keys: &'a str) -> Item<'a> {
-        self.shortcut = Some(keys);
+        self.caps = keys.split('+').collect();
+        self
+    }
+
+    /// `text` in one keycap where a shortcut's keys go, whatever it holds (a `+` too): a value
+    /// beside the words, not keys (About's version).
+    pub fn keycap(mut self, text: &'a str) -> Item<'a> {
+        self.caps = vec![text];
         self
     }
 
@@ -134,17 +142,14 @@ impl Widget for Item<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let words = ui.painter().layout_job(Text::Button.job_as_written(self.label, Color32::PLACEHOLDER));
         let keys: Vec<(Keycap<'_>, f32)> = self
-            .shortcut
-            .map(|k| {
-                k.split('+')
-                    .map(|key| {
-                        let cap = Keycap::new(key);
-                        let w = cap.width(ui.painter());
-                        (cap, w)
-                    })
-                    .collect()
+            .caps
+            .iter()
+            .map(|key| {
+                let cap = Keycap::new(key);
+                let w = cap.width(ui.painter());
+                (cap, w)
             })
-            .unwrap_or_default();
+            .collect();
         let keys_w = keys.iter().map(|(_, w)| w + KEYCAP_GAP).sum::<f32>() - if keys.is_empty() { 0.0 } else { KEYCAP_GAP };
         let arrow = Icon::ChevronRight.size().x;
         let mut natural = 2.0 * MENU_ITEM_PAD_X + words.size().x;
@@ -499,6 +504,38 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_keycap_item_draws_its_text_in_one_keycap_as_a_shortcuts_keys() {
+        // Whatever it holds, a `+` too, it stays one keycap, drawn where a shortcut's keys end,
+        // with a key's edge, corners, height and colour, faint when off.
+        const TEXT: &str = "0.5.0-rc.1+b2";
+        for (theme, t) in both() {
+            for off in [false, true] {
+                let at_ = format!("{theme:?} off {off}");
+                let mut at = [Rect::NOTHING; 2];
+                let shapes = painted(theme, |ui| {
+                    at = column(ui, |ui| {
+                        [Item::new("Undo").shortcut("Ctrl+Z"), Item::new("Check for Updates").keycap(TEXT)]
+                            .map(|item| ui.add_enabled(!off, item).rect)
+                    });
+                });
+                let [undo, item] = at;
+                let caps = edges_in(&shapes, item, 0.0);
+                let [cap] = caps[..] else { panic!("{at_}: one keycap: {caps:?}") };
+                let z = edges_in(&shapes, undo, 0.0).last().copied().unwrap_or_else(|| panic!("{at_}: Undo's keys"));
+                assert_eq!((cap.width, cap.colour, cap.radius), (z.width, z.colour, z.radius), "{at_}: a key's edge and corners");
+                assert!(
+                    close(cap.outer.height(), z.outer.height()) && close(cap.outer.center().y, item.center().y),
+                    "{at_}: a key's height, centred"
+                );
+                assert!(close(item.right() - cap.outer.right(), undo.right() - z.outer.right()), "{at_}: ending where the keys end");
+                let drawn: Vec<(String, Color32)> =
+                    texts(&shapes).into_iter().filter(|(_, r, _)| cap.outer.contains_rect(*r)).map(|(s, _, c)| (s, c)).collect();
+                assert_eq!(drawn, [(TEXT.to_uppercase(), if off { t.text_faint } else { t.text_muted })], "{at_}: all of it, in the keycap");
             }
         }
     }
