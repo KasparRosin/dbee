@@ -153,6 +153,8 @@ const UPDATE: &str = "app.update";
 pub(crate) const CHECK_FOR_UPDATES: &str = "app.checkForUpdates";
 /// The running version as the connection screen's version bar names it.
 pub(crate) const VERSION_WORDS: &str = concat!("dbee ", env!("CARGO_PKG_VERSION"));
+/// The running version, the number alone, as About's Check for Updates shows it.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How soon after the press before it a press on what opens a page is let go: a key held down
 /// presses its button many times a second, and each press would start an opener.
 const OPEN_AGAIN_SECS: f64 = 2.0;

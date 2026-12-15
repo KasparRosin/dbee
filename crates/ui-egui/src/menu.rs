@@ -1,15 +1,16 @@
 //! The menu bar, built from the commands' `menu` paths ([`DbeeApp::commands`]: the engine's and
 //! the UI-only ones): File, Edit, View, Query and About in that order ([`MENUS`]), then any other
 //! top menu a command names, each listing its commands in registry order, a deeper path as a
-//! submenu. About lists Check for Updates with the running version (`0.4.1`, the number alone) in
-//! one keycap where a shortcut's keys go; the entry is off while any check runs, the automatic one
-//! too, with the engine's reason ([`CHECK_RUNNING`]). Edit lists its commands in groups, a
-//! line between each: Undo, Redo | Copy, Select All | Apply, Reset. So does File: New Query Tab,
-//! Close Tab | Connect, Disconnect | Export Table…, Export Tables…, Import into Table…, Import as
-//! New Table… | Export Database…, Import Database… | Quick Search; a group with none of its
-//! commands registered leaves no line. The export and import entries say why they are off in
-//! plain sentences, Export Table… and Import into Table… are off without a table tab, and Export
-//! Tables… without a schema or a table selected in the tree ([`crate::transfers::file_menu`]).
+//! submenu. About lists Check for Updates with the running version, the number alone (`0.5.0`),
+//! in one keycap where a shortcut's keys go, and read out as the entry's value; the entry is off
+//! while any check runs, the automatic one too, with the engine's reason ([`CHECK_RUNNING`]). Edit
+//! lists its commands in groups, a line between each: Undo, Redo | Copy, Select All | Apply,
+//! Reset. So does File: New Query Tab, Close Tab | Connect, Disconnect | Export Table…, Export
+//! Tables…, Import into Table…, Import as New Table… | Export Database…, Import Database… | Quick
+//! Search; a group with none of its commands registered leaves no line. The export and import
+//! entries say why they are off in plain sentences, Export Table… and Import into Table… are off
+//! without a table tab, and Export Tables… without a schema or a table selected in the tree
+//! ([`crate::transfers::file_menu`]).
 //!
 //! An entry shows its label and its shortcut's keys, and is enabled as the command is now;
 //! hovering a disabled entry shows why. A menu with a chosen entry (View > Theme) marks it in a
@@ -35,7 +36,7 @@ use egui::containers::menu::MenuBar;
 use serde_json::json;
 
 use crate::DbeeApp;
-use crate::app::{CHECK_FOR_UPDATES, Origin};
+use crate::app::{CHECK_FOR_UPDATES, Origin, VERSION};
 use crate::automation::Tags;
 use crate::components::menu::{self, Item};
 use crate::components::tooltip::Hint;
@@ -45,9 +46,6 @@ use crate::shortcuts::SHORTCUTS;
 /// The top menus that come first, in this order: About last, so that a later top menu never lands
 /// between Query and About.
 pub const MENUS: &[&str] = &["File", "Edit", "View", "Query", "About"];
-
-/// The running version, the number alone, as Check for Updates shows it.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The params a menu entry runs with: those of its shortcut's row, else `{}`.
 pub fn params_for(shortcut: Option<&str>) -> Json {

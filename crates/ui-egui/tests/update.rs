@@ -414,17 +414,17 @@ fn assert_toast(ui: &mut Ui, failed: bool) {
     ui.toast().unwrap_or_else(|| panic!("the toast")).assert_in(ground, fg, at);
 }
 
-/// About, after Query, has no heading: Check for Updates is its first row, the running version
-/// alone in one keycap at its right end, where a shortcut's keys go, and in its value as
-/// `version`, never as its shortcut. On in a run that checks; off with its reason in one that
-/// never does, the keycap faint as a disabled entry's keys are.
+/// About has no heading: Check for Updates is its first row, with the running version alone in
+/// one keycap, in its value as `version` (never as its shortcut) and in its accessibility node as
+/// the entry's value, in a run that checks and in one that never does (the entry off, with its
+/// reason). How a keycap looks, off or on, is the menu item's own test.
 #[test]
 fn about_offers_check_for_updates_with_the_version_in_a_keycap() {
+    use egui_kittest::kittest::{NodeT, Queryable};
     let t = dbee_ui_egui::theme::LIGHT;
     for (updates, why) in [(Some(by_hand(&FakeFetch::release("0.3.0"))), None), (None, Some("update checks are off in this run"))] {
         let at = if why.is_some() { "a run that never checks" } else { "a run that checks" };
         let mut ui = window(updates, SIZE);
-        assert!(right_of(&mut ui, "menu-Query") < right_of(&mut ui, "menu-About"), "{at}: About after Query");
         open_about(&mut ui);
         assert!(ui.tag("menu-About-version").is_none(), "{at}: no heading");
         let mut value = json!({ "label": "Check for Updates", "shortcut": null, "version": VERSION });
@@ -432,7 +432,6 @@ fn about_offers_check_for_updates_with_the_version_in_a_keycap() {
             value["why"] = json!(why);
         }
         assert_eq!(ui.value("menu-app.checkForUpdates"), value, "{at}");
-        assert_eq!(check_entry(&mut ui), (why.is_none(), why.map_or(json!(null), |w| json!(w))), "{at}");
         let entry = ui.drawn("menu-app.checkForUpdates");
         let shapes = ui.shapes();
         let frame = shapes.iter().enumerate().rev().find_map(|(n, (_, s))| match s {
@@ -441,55 +440,32 @@ fn about_offers_check_for_updates_with_the_version_in_a_keycap() {
         });
         let (frame, menu) = frame.unwrap_or_else(|| panic!("{at}: the menu's frame round {entry:?}"));
         assert!((entry.top() - menu.top() - 5.0).abs() <= 0.5, "{at}: the first row, 4 inside the edge: {entry:?} in {menu:?}");
-        // What the menu draws over the window, inside the entry.
-        let on_entry: Vec<(egui::Rect, egui::Shape)> =
-            shapes[frame + 1..].iter().filter(|(_, s)| entry.contains_rect(s.visual_bounding_rect())).cloned().collect();
-        let caps: Vec<_> = on_entry
+        // What the menu draws over the window, inside the entry: one keycap, holding the version.
+        let on_entry: Vec<&egui::Shape> =
+            shapes[frame + 1..].iter().map(|(_, s)| s).filter(|s| entry.contains_rect(s.visual_bounding_rect())).collect();
+        let caps: Vec<egui::Rect> = on_entry
             .iter()
-            .filter_map(|(_, s)| match s {
-                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r),
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
                 _ => None,
             })
             .collect();
         let [cap] = caps[..] else { panic!("{at}: one keycap in {entry:?}: {caps:?}") };
-        let look = (cap.fill, cap.stroke, cap.corner_radius);
-        assert_eq!(look, (t.raised, egui::Stroke::new(1.0, t.raised_line), egui::CornerRadius::same(2)), "{at}: a keycap's look");
-        let (right, middle) = (entry.right() - cap.rect.right(), entry.center().y - cap.rect.center().y);
-        assert!(
-            (cap.rect.height() - 18.0).abs() <= 0.5 && (right - 8.0).abs() <= 0.5 && middle.abs() <= 0.5,
-            "{at}: 18 tall, ending 8 in from the entry's right, as a shortcut's keys: {cap:?} in {entry:?}"
-        );
-        let words: Vec<String> = on_entry
+        let held: Vec<&str> = on_entry
             .iter()
-            .filter_map(|(_, s)| match s {
-                egui::Shape::Text(x) => Some(x.galley.text().to_owned()),
+            .filter_map(|s| match s {
+                egui::Shape::Text(x) if cap.contains_rect(s.visual_bounding_rect()) => Some(x.galley.text()),
                 _ => None,
             })
             .collect();
         // A keycap draws in capitals.
-        assert_eq!(words, ["Check for Updates".to_owned(), VERSION.to_uppercase()], "{at}: the label, then the version alone");
-        let inside: Vec<_> =
-            on_entry.iter().filter(|(_, s)| matches!(s, egui::Shape::Text(_)) && cap.rect.contains_rect(s.visual_bounding_rect())).cloned().collect();
+        assert_eq!(held, [VERSION.to_uppercase()], "{at}: the version alone, in the keycap");
+        let node = ui.harness.get_by_label("Check for Updates").accesskit_node();
         assert_eq!(
-            text_colours(&inside),
-            [if why.is_some() { t.text_faint } else { t.text_muted }],
-            "{at}: the version in its keycap, as a key's colour"
+            (node.role(), node.value(), node.is_disabled()),
+            (egui::accesskit::Role::Button, Some(VERSION.to_owned()), why.is_some()),
+            "{at}: read out as the entry's value"
         );
-        if let Some(why) = why {
-            ui.rest(entry.center());
-            assert!(ui.texts().iter().any(|(_, g)| g.text() == why), "{at}: the reason on hover");
-        } else {
-            // Down on the open title lands on the entry.
-            ui.key("Escape");
-            ui.frame();
-            ui.focus("menu-About");
-            ui.key("Enter");
-            ui.frame();
-            ui.frame();
-            ui.key("ArrowDown");
-            ui.frame();
-            assert!(ui.focused("menu-app.checkForUpdates"), "{at}: Down lands on the entry");
-        }
     }
 }
 

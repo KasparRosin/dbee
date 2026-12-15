@@ -72,6 +72,8 @@ pub struct Item<'a> {
     label: &'a str,
     /// What its keycaps hold, one each.
     caps: Vec<&'a str>,
+    /// What it reads out as its value: its [`Item::keycap`]'s text (a shortcut's keys are not).
+    value: Option<&'a str>,
     destructive: bool,
     choice: Option<bool>,
     submenu: bool,
@@ -83,19 +85,33 @@ pub struct Item<'a> {
 impl<'a> Item<'a> {
     /// `label` is drawn as written.
     pub fn new(label: &'a str) -> Item<'a> {
-        Item { label, caps: Vec::new(), destructive: false, choice: None, submenu: false, highlighted: false, focusable: true, look: None }
+        Item {
+            label,
+            caps: Vec::new(),
+            value: None,
+            destructive: false,
+            choice: None,
+            submenu: false,
+            highlighted: false,
+            focusable: true,
+            look: None,
+        }
     }
 
-    /// `keys` as `shortcuts.rs` writes them (`Ctrl+Shift+Z`), drawn as one keycap per key.
+    /// `keys` as `shortcuts.rs` writes them (`Ctrl+Shift+Z`), drawn as one keycap per key. It
+    /// and [`Item::keycap`] set the same keycaps: the later call replaces the earlier.
     pub fn shortcut(mut self, keys: &'a str) -> Item<'a> {
         self.caps = keys.split('+').collect();
+        self.value = None;
         self
     }
 
     /// `text` in one keycap where a shortcut's keys go, whatever it holds (a `+` too): a value
-    /// beside the words, not keys (About's version).
+    /// beside the words, not keys (About's version), so it is also read out as the item's value.
+    /// It and [`Item::shortcut`] set the same keycaps: the later call replaces the earlier.
     pub fn keycap(mut self, text: &'a str) -> Item<'a> {
         self.caps = vec![text];
+        self.value = Some(text);
         self
     }
 
@@ -141,23 +157,23 @@ impl<'a> Item<'a> {
 impl Widget for Item<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let words = ui.painter().layout_job(Text::Button.job_as_written(self.label, Color32::PLACEHOLDER));
-        let keys: Vec<(Keycap<'_>, f32)> = self
+        let caps: Vec<(Keycap<'_>, f32)> = self
             .caps
             .iter()
-            .map(|key| {
-                let cap = Keycap::new(key);
+            .map(|text| {
+                let cap = Keycap::new(text);
                 let w = cap.width(ui.painter());
                 (cap, w)
             })
             .collect();
-        let keys_w = keys.iter().map(|(_, w)| w + KEYCAP_GAP).sum::<f32>() - if keys.is_empty() { 0.0 } else { KEYCAP_GAP };
+        let caps_w = caps.iter().map(|(_, w)| w + KEYCAP_GAP).sum::<f32>() - if caps.is_empty() { 0.0 } else { KEYCAP_GAP };
         let arrow = Icon::ChevronRight.size().x;
         let mut natural = 2.0 * MENU_ITEM_PAD_X + words.size().x;
         if self.choice.is_some() {
             natural += MENU_MARK + MENU_ITEM_GAP;
         }
-        if !keys.is_empty() {
-            natural += MENU_ITEM_GAP + MENU_KEYS_PAD + keys_w;
+        if !caps.is_empty() {
+            natural += MENU_ITEM_GAP + MENU_KEYS_PAD + caps_w;
         }
         if self.submenu {
             natural += MENU_ITEM_GAP + arrow;
@@ -166,9 +182,13 @@ impl Widget for Item<'_> {
         let width = if ui.layout().horizontal_justify() { ui.available_width().max(natural) } else { natural };
         let sense = if self.focusable { Sense::click() } else { Sense::CLICK };
         let (rect, r) = ui.allocate_exact_size(vec2(width, MENU_ITEM_H), sense);
-        r.widget_info(|| match self.choice {
-            Some(chosen) => WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), chosen, self.label),
-            None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label),
+        r.widget_info(|| {
+            let mut info = match self.choice {
+                Some(chosen) => WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), chosen, self.label),
+                None => WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.label),
+            };
+            info.current_text_value = self.value.map(str::to_owned);
+            info
         });
         let look = self.look.unwrap_or_else(|| Look::of(ui, &r));
         if !ui.is_rect_visible(rect) {
@@ -201,8 +221,8 @@ impl Widget for Item<'_> {
             Icon::ChevronRight.paint(&p, pos2(right - arrow / 2.0, y), if off { t.text_faint } else { t.text_muted });
             right -= arrow + MENU_ITEM_GAP;
         }
-        let mut left = right - keys_w;
-        for (cap, w) in &keys {
+        let mut left = right - caps_w;
+        for (cap, w) in &caps {
             cap.paint(&p, pos2(left, y), off);
             left += w + KEYCAP_GAP;
         }
